@@ -247,3 +247,84 @@ test('remoteRepository caches locally when offline and retries once network retu
 
   repo.dispose()
 })
+
+test('remoteRepository.importLocal() is one-time, idempotent, leaves localStorage untouched, and degrades cleanly offline', async () => {
+  const localState = createInitialState()
+  localState.products.body_butter.sellingPrice = 375
+  const rawLocalPayload = JSON.stringify(localState)
+  const storage = createMemoryStorage({ [STORAGE_KEY]: rawLocalPayload })
+  const localRepo = createLocalRepository(storage)
+
+  let serverSnapshot = null
+  let simulateOffline = false
+  const statuses = []
+
+  const repo = createRemoteRepository({
+    baseUrl: '',
+    localRepo,
+    fetchImpl: async (url, init) => {
+      if (simulateOffline) {
+        throw new Error('Network down')
+      }
+      if (url.endsWith('/import') && init.method === 'POST') {
+        const body = JSON.parse(init.body)
+        if (serverSnapshot) {
+          return makeJsonResponse(200, {
+            imported: false,
+            already_populated: true,
+            ...serverSnapshot,
+          })
+        }
+        serverSnapshot = {
+          has_data: true,
+          updated_at: '2026-11-20T13:00:00.000000Z',
+          ...body,
+        }
+        return makeJsonResponse(200, {
+          imported: true,
+          already_populated: false,
+          ...serverSnapshot,
+        })
+      }
+      return makeJsonResponse(200, serverSnapshot || { has_data: false, updated_at: null })
+    },
+    onStatusChange: (s) => statuses.push(s.status),
+  })
+
+  // Empty server + existing local payload -> eligible for import
+  const initialLoad = await repo.load()
+  assert.equal(initialLoad.hasServerData, false)
+  assert.equal(localRepo.hasStoredPayload(), true)
+
+  // Offline import failure does not throw and leaves localStorage untouched
+  simulateOffline = true
+  const failedImport = await repo.importLocal(localRepo.readStoredPayload())
+  assert.equal(failedImport.offline, true)
+  assert.equal(failedImport.imported, false)
+  assert.equal(statuses.at(-1), 'offline')
+  assert.equal(storage.getItem(STORAGE_KEY), rawLocalPayload)
+
+  // First online import succeeds and leaves localStorage byte-for-byte identical
+  simulateOffline = false
+  const firstImport = await repo.importLocal(localRepo.readStoredPayload())
+  assert.equal(firstImport.offline, false)
+  assert.equal(firstImport.imported, true)
+  assert.equal(firstImport.alreadyPopulated, false)
+  assert.equal(firstImport.state.products.body_butter.sellingPrice, 375)
+  assert.equal(statuses.at(-1), 'saved')
+  assert.equal(storage.getItem(STORAGE_KEY), rawLocalPayload)
+
+  // Second call is idempotent (alreadyPopulated=true, does not overwrite server data)
+  const differentState = createInitialState()
+  differentState.products.body_butter.sellingPrice = 999
+  const secondImport = await repo.importLocal(differentState)
+  assert.equal(secondImport.imported, false)
+  assert.equal(secondImport.alreadyPopulated, true)
+  assert.equal(secondImport.state.products.body_butter.sellingPrice, 375)
+  assert.equal(storage.getItem(STORAGE_KEY), rawLocalPayload)
+
+  // Subsequent load reports hasServerData=true
+  const reloadAfter = await repo.load()
+  assert.equal(reloadAfter.hasServerData, true)
+  repo.dispose()
+})

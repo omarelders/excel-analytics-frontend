@@ -32,9 +32,11 @@ export function useFormulaCogsState() {
   )
   const [syncStatus, setSyncStatus] = useState(null)
   const [syncNotice, setSyncNotice] = useState(null)
+  const [canImportLocal, setCanImportLocal] = useState(false)
 
   const remoteRepoRef = useRef(null)
   const hydratedRef = useRef(false)
+  const importingRef = useRef(false)
   const lastSyncedFingerprintRef = useRef(null)
   const activeProductIdRef = useRef('body_butter')
   const unitsInBatchRef = useRef({})
@@ -50,10 +52,13 @@ export function useFormulaCogsState() {
     hydratedRef.current = false
     const repo = createRemoteRepository({
       baseUrl: API_BASE_URL,
-      onStatusChange: ({ status, notice }) => {
+      onStatusChange: ({ status, notice, hasServerData }) => {
         if (cancelled) return
         setSyncStatus(status)
         setSyncNotice(notice ?? null)
+        if (status === 'saved' && hasServerData) {
+          setCanImportLocal(false)
+        }
       },
     })
     remoteRepoRef.current = repo
@@ -68,6 +73,11 @@ export function useFormulaCogsState() {
       lastSyncedFingerprintRef.current = serializePersistedInputs(merged)
       hydratedRef.current = true
       setState(merged)
+      setCanImportLocal(
+        !result.hasServerData &&
+          result.source !== 'offline' &&
+          localRepository.hasStoredPayload(),
+      )
     })
 
     const handleOnline = () => {
@@ -257,6 +267,37 @@ export function useFormulaCogsState() {
     lastSyncedFingerprintRef.current = serializePersistedInputs(merged)
     hydratedRef.current = true
     setState(merged)
+    setCanImportLocal(
+      !result.hasServerData &&
+        result.source !== 'offline' &&
+        localRepository.hasStoredPayload(),
+    )
+  }, [])
+
+  const importFromBrowser = useCallback(async () => {
+    const repo = remoteRepoRef.current
+    if (!repo || importingRef.current) return
+    const localPayload = localRepository.readStoredPayload()
+    if (!localPayload) {
+      setCanImportLocal(false)
+      return
+    }
+    importingRef.current = true
+    try {
+      const result = await repo.importLocal(localPayload)
+      if (result.offline || !result.state) return
+      const merged = {
+        ...result.state,
+        activeProductId:
+          activeProductIdRef.current === 'body_splash' ? 'body_splash' : 'body_butter',
+      }
+      lastSyncedFingerprintRef.current = serializePersistedInputs(merged)
+      hydratedRef.current = true
+      setState(merged)
+      setCanImportLocal(false)
+    } finally {
+      importingRef.current = false
+    }
   }, [])
 
   const resetToDefaults = useCallback(() => {
@@ -283,7 +324,9 @@ export function useFormulaCogsState() {
     isRemoteMode,
     syncStatus: isRemoteMode ? syncStatus : null,
     syncNotice: isRemoteMode ? syncNotice : null,
+    canImportLocal: isRemoteMode && canImportLocal,
     reloadFromServer: isRemoteMode ? reloadFromServer : null,
+    importFromBrowser: isRemoteMode ? importFromBrowser : null,
     setActiveProductId,
     updateProductField,
     updateFormulaRow,

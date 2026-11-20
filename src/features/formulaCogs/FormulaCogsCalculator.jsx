@@ -40,7 +40,9 @@ function FormulaCogsCalculator() {
     isRemoteMode,
     syncStatus,
     syncNotice,
+    canImportLocal,
     reloadFromServer,
+    importFromBrowser,
     setActiveProductId,
     updateProductField,
     updateFormulaRow,
@@ -195,6 +197,16 @@ function FormulaCogsCalculator() {
     }
   }
 
+  const handleImportFromBrowser = () => {
+    if (
+      window.confirm(
+        'Import your Formula COGS data from this browser to the server? Your local browser copy will remain untouched.',
+      )
+    ) {
+      importFromBrowser?.()
+    }
+  }
+
   const isMaterialsView = activeView === 'materials'
   const isMlProduct = breakdown.sellUnit === 'ml'
   const showVolumeColumn = isMlProduct && showVolumes
@@ -239,6 +251,11 @@ function FormulaCogsCalculator() {
                 Reload
               </button>
             </>
+          )}
+          {isRemoteMode && canImportLocal && (
+            <button type="button" className="btn btn-outline" onClick={handleImportFromBrowser}>
+              Import from this browser
+            </button>
           )}
           <button type="button" className="btn btn-outline fc-reset-btn" onClick={handleReset}>
             <RotateCcw size={16} aria-hidden="true" />
