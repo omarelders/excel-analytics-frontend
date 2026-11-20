@@ -1,54 +1,7 @@
-import { useState, useEffect, useCallback } from 'react'
-import { STORAGE_KEY, DEFAULT_MATERIALS, createInitialState } from './formulaDefaults'
+import { useState, useEffect, useCallback, useMemo } from 'react'
+import { createInitialState } from './formulaDefaults'
 import { computeCostPerUnit, toNonNegNum, toPositiveDensity } from './cogsMath'
-
-function loadPersistedState() {
-  const fallback = createInitialState()
-  const defaultMatById = new Map(DEFAULT_MATERIALS.map((m) => [m.id, m]))
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) return fallback
-    const parsed = JSON.parse(raw)
-    if (
-      !parsed ||
-      !Array.isArray(parsed.materials) ||
-      !parsed.products?.body_butter ||
-      !parsed.products?.body_splash
-    ) {
-      return fallback
-    }
-    const hydratedMaterials = parsed.materials.map((m) => {
-      const def = defaultMatById.get(m.id)
-      const density = toPositiveDensity(m.density ?? def?.density, 1.0)
-      return {
-        ...def,
-        ...m,
-        density,
-        costPerUnit: computeCostPerUnit(m.packPrice, m.packQty),
-      }
-    })
-    return {
-      activeProductId: parsed.activeProductId === 'body_splash' ? 'body_splash' : 'body_butter',
-      materials: hydratedMaterials,
-      products: {
-        body_butter: {
-          ...fallback.products.body_butter,
-          ...parsed.products.body_butter,
-          sellUnit: parsed.products.body_butter.sellUnit || 'g',
-          measuredFillWeight: parsed.products.body_butter.measuredFillWeight ?? null,
-        },
-        body_splash: {
-          ...fallback.products.body_splash,
-          ...parsed.products.body_splash,
-          sellUnit: parsed.products.body_splash.sellUnit || 'ml',
-          measuredFillWeight: parsed.products.body_splash.measuredFillWeight ?? null,
-        },
-      },
-    }
-  } catch {
-    return fallback
-  }
-}
+import { getFormulaRepository } from './formulaRepository'
 
 function makeSlugId(name, existingIds) {
   const base =
@@ -66,15 +19,12 @@ function makeSlugId(name, existingIds) {
 }
 
 export function useFormulaCogsState() {
-  const [state, setState] = useState(loadPersistedState)
+  const repo = useMemo(() => getFormulaRepository(), [])
+  const [state, setState] = useState(() => repo.load())
 
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
-    } catch {
-      // Ignore storage quota errors cleanly
-    }
-  }, [state])
+    repo.save(state)
+  }, [repo, state])
 
   const setActiveProductId = useCallback((productId) => {
     setState((prev) => ({
