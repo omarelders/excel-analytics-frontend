@@ -37,6 +37,10 @@ const PHASE_OPTIONS = [
 function FormulaCogsCalculator() {
   const {
     state,
+    isRemoteMode,
+    syncStatus,
+    syncNotice,
+    reloadFromServer,
     setActiveProductId,
     updateProductField,
     updateFormulaRow,
@@ -183,7 +187,10 @@ function FormulaCogsCalculator() {
   }
 
   const handleReset = () => {
-    if (window.confirm('Reset all material prices, densities, and both formulas back to defaults?')) {
+    const confirmMsg = isRemoteMode
+      ? 'Reset all material prices, densities, and both formulas back to defaults? This will overwrite your saved data on the server.'
+      : 'Reset all material prices, densities, and both formulas back to defaults?'
+    if (window.confirm(confirmMsg)) {
       resetToDefaults()
     }
   }
@@ -208,6 +215,31 @@ function FormulaCogsCalculator() {
         </div>
 
         <div className="fc-header-actions">
+          {isRemoteMode && syncStatus === 'saving' && (
+            <span className="badge badge-default" role="status" aria-live="polite">
+              Saving...
+            </span>
+          )}
+          {isRemoteMode && syncStatus === 'saved' && (
+            <span className="badge badge-success" role="status" aria-live="polite">
+              Saved
+            </span>
+          )}
+          {isRemoteMode && syncStatus === 'offline' && (
+            <span className="badge badge-warning" role="status" aria-live="polite">
+              {syncNotice || 'Offline'}
+            </span>
+          )}
+          {isRemoteMode && syncStatus === 'conflict' && (
+            <>
+              <span className="badge badge-error" role="alert">
+                {syncNotice || 'Conflict — reload to sync'}
+              </span>
+              <button type="button" className="btn btn-outline btn-sm" onClick={reloadFromServer}>
+                Reload
+              </button>
+            </>
+          )}
           <button type="button" className="btn btn-outline fc-reset-btn" onClick={handleReset}>
             <RotateCcw size={16} aria-hidden="true" />
             <span>Reset Defaults</span>

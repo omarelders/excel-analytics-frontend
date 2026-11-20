@@ -1,4 +1,5 @@
 import { localRepository } from './localRepository.js'
+import { createRemoteRepository } from './remoteRepository.js'
 
 export function getFormulaBackendFlag(env) {
   const source = env ?? (typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env : {})
@@ -14,7 +15,7 @@ export function getFormulaRepository({
   flag,
   isLoggedIn = false,
   localRepo = localRepository,
-  createRemote = null,
+  createRemote = createRemoteRepository,
 } = {}) {
   const resolvedFlag = flag ?? getFormulaBackendFlag()
   if (resolvedFlag === 'on' && isLoggedIn && typeof createRemote === 'function') {

@@ -1,7 +1,12 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
+import { useAuth } from '../../context/AuthContext'
+import { API_BASE_URL } from '../../config/apiBaseUrl'
 import { createInitialState } from './formulaDefaults'
 import { computeCostPerUnit, toNonNegNum, toPositiveDensity } from './cogsMath'
-import { getFormulaRepository } from './formulaRepository'
+import { isFormulaBackendEnabled } from './formulaRepository'
+import { localRepository } from './localRepository'
+import { createRemoteRepository } from './remoteRepository'
+import { serializePersistedInputs } from './formulaMapper'
 
 function makeSlugId(name, existingIds) {
   const base =
@@ -19,12 +24,85 @@ function makeSlugId(name, existingIds) {
 }
 
 export function useFormulaCogsState() {
-  const repo = useMemo(() => getFormulaRepository(), [])
-  const [state, setState] = useState(() => repo.load())
+  const { user } = useAuth()
+  const isRemoteMode = isFormulaBackendEnabled() && Boolean(user)
+
+  const [state, setState] = useState(() =>
+    isRemoteMode ? createInitialState() : localRepository.load(),
+  )
+  const [syncStatus, setSyncStatus] = useState(null)
+  const [syncNotice, setSyncNotice] = useState(null)
+
+  const remoteRepoRef = useRef(null)
+  const hydratedRef = useRef(false)
+  const lastSyncedFingerprintRef = useRef(null)
+  const activeProductIdRef = useRef('body_butter')
+  const unitsInBatchRef = useRef({})
 
   useEffect(() => {
-    repo.save(state)
-  }, [repo, state])
+    if (!isRemoteMode) {
+      hydratedRef.current = false
+      remoteRepoRef.current = null
+      return undefined
+    }
+
+    let cancelled = false
+    hydratedRef.current = false
+    const repo = createRemoteRepository({
+      baseUrl: API_BASE_URL,
+      onStatusChange: ({ status, notice }) => {
+        if (cancelled) return
+        setSyncStatus(status)
+        setSyncNotice(notice ?? null)
+      },
+    })
+    remoteRepoRef.current = repo
+
+    repo.load({ unitsInBatchByProduct: unitsInBatchRef.current }).then((result) => {
+      if (cancelled) return
+      const merged = {
+        ...result.state,
+        activeProductId:
+          activeProductIdRef.current === 'body_splash' ? 'body_splash' : 'body_butter',
+      }
+      lastSyncedFingerprintRef.current = serializePersistedInputs(merged)
+      hydratedRef.current = true
+      setState(merged)
+    })
+
+    const handleOnline = () => {
+      repo.retryPending()
+    }
+    window.addEventListener('online', handleOnline)
+
+    return () => {
+      cancelled = true
+      window.removeEventListener('online', handleOnline)
+      repo.dispose()
+      if (remoteRepoRef.current === repo) {
+        remoteRepoRef.current = null
+      }
+    }
+  }, [isRemoteMode])
+
+  useEffect(() => {
+    activeProductIdRef.current = state.activeProductId
+    unitsInBatchRef.current = {
+      body_butter: state.products.body_butter?.unitsInBatch ?? 1,
+      body_splash: state.products.body_splash?.unitsInBatch ?? 1,
+    }
+
+    if (!isRemoteMode) {
+      localRepository.save(state)
+      return
+    }
+
+    if (!hydratedRef.current || !remoteRepoRef.current) return
+    const fingerprint = serializePersistedInputs(state)
+    if (fingerprint === lastSyncedFingerprintRef.current) return
+    lastSyncedFingerprintRef.current = fingerprint
+    remoteRepoRef.current.save(state)
+  }, [state, isRemoteMode])
 
   const setActiveProductId = useCallback((productId) => {
     setState((prev) => ({
@@ -167,16 +245,45 @@ export function useFormulaCogsState() {
     })
   }, [])
 
+  const reloadFromServer = useCallback(async () => {
+    const repo = remoteRepoRef.current
+    if (!repo) return
+    const result = await repo.load({ unitsInBatchByProduct: unitsInBatchRef.current })
+    const merged = {
+      ...result.state,
+      activeProductId:
+        activeProductIdRef.current === 'body_splash' ? 'body_splash' : 'body_butter',
+    }
+    lastSyncedFingerprintRef.current = serializePersistedInputs(merged)
+    hydratedRef.current = true
+    setState(merged)
+  }, [])
+
   const resetToDefaults = useCallback(() => {
-    const fresh = createInitialState()
+    const freshBase = createInitialState()
+    if (isRemoteMode && remoteRepoRef.current) {
+      const fresh = {
+        ...freshBase,
+        activeProductId:
+          activeProductIdRef.current === 'body_splash' ? 'body_splash' : 'body_butter',
+      }
+      lastSyncedFingerprintRef.current = serializePersistedInputs(fresh)
+      setState(fresh)
+      remoteRepoRef.current.save(fresh, { immediate: true, force: true })
+      return
+    }
     setState((prev) => ({
-      ...fresh,
+      ...freshBase,
       activeProductId: prev.activeProductId,
     }))
-  }, [])
+  }, [isRemoteMode])
 
   return {
     state,
+    isRemoteMode,
+    syncStatus: isRemoteMode ? syncStatus : null,
+    syncNotice: isRemoteMode ? syncNotice : null,
+    reloadFromServer: isRemoteMode ? reloadFromServer : null,
     setActiveProductId,
     updateProductField,
     updateFormulaRow,

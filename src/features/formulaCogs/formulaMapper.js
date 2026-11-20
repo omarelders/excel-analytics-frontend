@@ -148,7 +148,7 @@ export function toDbRows(state, { previousRows = null, now = new Date().toISOStr
         formula_version_id: version.id,
         material_id: row.materialId,
         phase: row.phase || 'Active',
-        pct: Math.min(100, toNonNegNum(row.pct)),
+        pct: toNonNegNum(row.pct),
         is_trace: Boolean(row.isTrace),
         note: row.note ?? null,
         sort_order: index,

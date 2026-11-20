@@ -114,6 +114,7 @@ test('getFormulaRepository selects localRepo unless flag is on AND user is logge
 
   assert.equal(getFormulaRepository({ flag: 'off', isLoggedIn: true, localRepo, createRemote }), localRepo)
   assert.equal(getFormulaRepository({ flag: 'on', isLoggedIn: false, localRepo, createRemote }), localRepo)
-  assert.equal(getFormulaRepository({ flag: 'on', isLoggedIn: true, localRepo }), localRepo)
+  assert.equal(getFormulaRepository({ flag: 'on', isLoggedIn: true, localRepo, createRemote: null }), localRepo)
   assert.equal(getFormulaRepository({ flag: 'on', isLoggedIn: true, localRepo, createRemote }), remoteStub)
+  assert.equal(getFormulaRepository({ flag: 'on', isLoggedIn: true, localRepo }).mode, 'remote')
 })
