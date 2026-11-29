@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useMemo } from 'react'
-import { Play, Pause } from 'lucide-react'
+import { Play, Pause, Loader2 } from 'lucide-react'
 import './WaveformPlayer.css'
 
 /**
@@ -16,36 +16,164 @@ const generateWaveformBars = (count = 35, seed = 12345) => {
   return bars
 }
 
-function WaveformPlayer({ audioData, duration, noteId }) {
+/**
+ * Resolves a base64 audio payload into a data URI by inspecting decoded magic bytes.
+ */
+const resolveAudioDataUri = (rawAudio) => {
+  if (!rawAudio) return ''
+  if (rawAudio.startsWith('data:')) return rawAudio
+
+  try {
+    const sample = rawAudio.slice(0, 24)
+    const padded = sample.padEnd(Math.ceil(sample.length / 4) * 4, '=')
+    const decoded = atob(padded)
+    const bytes = new Uint8Array(decoded.length)
+    for (let i = 0; i < decoded.length; i++) {
+      bytes[i] = decoded.charCodeAt(i)
+    }
+
+    // ISO BMFF / MP4 / M4A ("ftyp" at offset 4)
+    if (
+      bytes.length >= 8 &&
+      bytes[4] === 0x66 &&
+      bytes[5] === 0x74 &&
+      bytes[6] === 0x79 &&
+      bytes[7] === 0x70
+    ) {
+      return 'data:audio/mp4;base64,' + rawAudio
+    }
+
+    // Ogg ("OggS")
+    if (
+      bytes.length >= 4 &&
+      bytes[0] === 0x4f &&
+      bytes[1] === 0x67 &&
+      bytes[2] === 0x67 &&
+      bytes[3] === 0x53
+    ) {
+      return 'data:audio/ogg;base64,' + rawAudio
+    }
+
+    // FLAC ("fLaC")
+    if (
+      bytes.length >= 4 &&
+      bytes[0] === 0x66 &&
+      bytes[1] === 0x4c &&
+      bytes[2] === 0x61 &&
+      bytes[3] === 0x43
+    ) {
+      return 'data:audio/flac;base64,' + rawAudio
+    }
+
+    // MP3 ("ID3" tag or MPEG frame sync 0xFF 0xFB / 0xFF 0xF3 / 0xFF 0xF2)
+    if (
+      (bytes.length >= 3 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
+      (bytes.length >= 2 && bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0)
+    ) {
+      return 'data:audio/mpeg;base64,' + rawAudio
+    }
+
+    // EBML / WebM (\x1A\x45\xDF\xA3)
+    if (
+      bytes.length >= 4 &&
+      bytes[0] === 0x1a &&
+      bytes[1] === 0x45 &&
+      bytes[2] === 0xdf &&
+      bytes[3] === 0xa3
+    ) {
+      return 'data:audio/webm;base64,' + rawAudio
+    }
+  } catch {
+    // Fall back to audio/webm if header probe fails
+  }
+
+  return 'data:audio/webm;base64,' + rawAudio
+}
+
+function WaveformPlayer({ audioData, duration, noteId, hasAudio = false, onLoadAudio }) {
   const audioRef = useRef(null)
   const waveformRef = useRef(null)
   const animationRef = useRef(null)
-  
+  const isMountedRef = useRef(true)
+  const wantPlayRef = useRef(false)
+  const pendingAutoPlayRef = useRef(false)
+
+  const [lazyAudioData, setLazyAudioData] = useState(null)
+  const [isLoadingAudio, setIsLoadingAudio] = useState(false)
   const [isPlaying, setIsPlaying] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
   const [totalDuration, setTotalDuration] = useState(duration || 0)
-  const waveformBars = useMemo(() => generateWaveformBars(35, noteId || 12345), [noteId])
   const [isReady, setIsReady] = useState(false)
-  
-  // Create audio element once
+  const waveformBars = useMemo(() => generateWaveformBars(35, noteId || 12345), [noteId])
+
+  const effectiveAudioData = audioData || lazyAudioData
+
+  // Track mount status across async callbacks
   useEffect(() => {
-    if (!audioData) return
-    
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+      wantPlayRef.current = false
+      pendingAutoPlayRef.current = false
+    }
+  }, [])
+
+  // Reset lazy-loaded audio if this player is reused for a different note
+  useEffect(() => {
+    setLazyAudioData(null)
+    setIsLoadingAudio(false)
+    pendingAutoPlayRef.current = false
+  }, [noteId])
+
+  // Create and manage audio element whenever audioData or duration changes
+  useEffect(() => {
+    let active = true
+    wantPlayRef.current = false
+    setIsPlaying(false)
+    setCurrentTime(0)
+    setIsReady(false)
+    setTotalDuration(duration || 0)
+
+    if (!effectiveAudioData) {
+      audioRef.current = null
+      return
+    }
+
     const audio = new Audio()
     audioRef.current = audio
-    
-    // Set up event listeners BEFORE setting src
+    let didAutoPlay = false
+
     const handleLoadedData = () => {
-      console.log('Audio loaded, duration:', audio.duration)
-      if (audio.duration && !isNaN(audio.duration) && audio.duration !== Infinity) {
+      if (!active || !isMountedRef.current) return
+      if (audio.duration && !Number.isNaN(audio.duration) && audio.duration !== Infinity) {
         setTotalDuration(audio.duration)
       } else if (duration) {
         setTotalDuration(duration)
       }
       setIsReady(true)
+
+      if (pendingAutoPlayRef.current && !didAutoPlay) {
+        didAutoPlay = true
+        pendingAutoPlayRef.current = false
+        wantPlayRef.current = true
+        audio.play().then(() => {
+          if (active && isMountedRef.current && wantPlayRef.current) {
+            setIsPlaying(true)
+          } else {
+            audio.pause()
+          }
+        }).catch((err) => {
+          console.error('Auto-play failed:', err)
+          if (active && isMountedRef.current) {
+            wantPlayRef.current = false
+            setIsPlaying(false)
+          }
+        })
+      }
     }
-    
+
     const handleTimeUpdate = () => {
+      if (!active || !isMountedRef.current) return
       setCurrentTime(audio.currentTime)
       setTotalDuration((prev) => {
         if (prev === 0 && audio.currentTime > 0) {
@@ -56,33 +184,36 @@ function WaveformPlayer({ audioData, duration, noteId }) {
     }
 
     const handleEnded = () => {
+      if (!active || !isMountedRef.current) return
+      wantPlayRef.current = false
       setIsPlaying(false)
       setCurrentTime(0)
       if (animationRef.current) {
         cancelAnimationFrame(animationRef.current)
       }
     }
-    
+
     const handleError = (e) => {
       console.error('Audio error:', e)
+      if (active && isMountedRef.current) {
+        wantPlayRef.current = false
+        pendingAutoPlayRef.current = false
+        setIsPlaying(false)
+      }
     }
-    
+
     audio.addEventListener('loadeddata', handleLoadedData)
     audio.addEventListener('canplaythrough', handleLoadedData)
     audio.addEventListener('timeupdate', handleTimeUpdate)
     audio.addEventListener('ended', handleEnded)
     audio.addEventListener('error', handleError)
-    
-    // Support both audio/webm and audio/mp4 while preserving the base64 data URI literal
-    const resolvedSrc = audioData.startsWith('data:')
-      ? audioData
-      : audioData.startsWith('AAAA')
-        ? 'data:audio/mp4;base64,' + audioData
-        : 'data:audio/webm;base64,' + audioData
-    audio.src = resolvedSrc
+
+    audio.src = resolveAudioDataUri(effectiveAudioData)
     audio.load()
-    
+
     return () => {
+      active = false
+      wantPlayRef.current = false
       audio.removeEventListener('loadeddata', handleLoadedData)
       audio.removeEventListener('canplaythrough', handleLoadedData)
       audio.removeEventListener('timeupdate', handleTimeUpdate)
@@ -90,12 +221,15 @@ function WaveformPlayer({ audioData, duration, noteId }) {
       audio.removeEventListener('error', handleError)
       audio.pause()
       audio.src = ''
+      if (audioRef.current === audio) {
+        audioRef.current = null
+      }
       if (animationRef.current) {
         cancelAnimationFrame(animationRef.current)
       }
     }
-  }, [audioData, duration])
-  
+  }, [effectiveAudioData, duration])
+
   // Use requestAnimationFrame for smooth progress updates
   useEffect(() => {
     const updateProgress = () => {
@@ -104,11 +238,11 @@ function WaveformPlayer({ audioData, duration, noteId }) {
         animationRef.current = requestAnimationFrame(updateProgress)
       }
     }
-    
+
     if (isPlaying) {
       animationRef.current = requestAnimationFrame(updateProgress)
     }
-    
+
     return () => {
       if (animationRef.current) {
         cancelAnimationFrame(animationRef.current)
@@ -116,20 +250,55 @@ function WaveformPlayer({ audioData, duration, noteId }) {
     }
   }, [isPlaying])
 
-  const togglePlay = (e) => {
+  const togglePlay = async (e) => {
     e.stopPropagation()
     e.preventDefault()
-    
-    if (!audioRef.current || !isReady) return
-    
+
+    // Lazy-load audio on demand if not yet fetched
+    if (!effectiveAudioData) {
+      if (!hasAudio || !onLoadAudio || isLoadingAudio) return
+      setIsLoadingAudio(true)
+      pendingAutoPlayRef.current = true
+      try {
+        const fetched = await onLoadAudio(noteId)
+        if (!isMountedRef.current) return
+        if (fetched) {
+          setLazyAudioData(fetched)
+        } else {
+          pendingAutoPlayRef.current = false
+        }
+      } catch (err) {
+        console.error('Failed to load audio:', err)
+        pendingAutoPlayRef.current = false
+      } finally {
+        if (isMountedRef.current) {
+          setIsLoadingAudio(false)
+        }
+      }
+      return
+    }
+
+    const audio = audioRef.current
+    if (!audio || !isReady) return
+
     if (isPlaying) {
-      audioRef.current.pause()
+      wantPlayRef.current = false
+      audio.pause()
       setIsPlaying(false)
     } else {
-      audioRef.current.play().then(() => {
-        setIsPlaying(true)
-      }).catch(err => {
+      wantPlayRef.current = true
+      audio.play().then(() => {
+        if (isMountedRef.current && wantPlayRef.current && audioRef.current === audio) {
+          setIsPlaying(true)
+        } else {
+          audio.pause()
+        }
+      }).catch((err) => {
         console.error('Play failed:', err)
+        if (isMountedRef.current && audioRef.current === audio) {
+          wantPlayRef.current = false
+          setIsPlaying(false)
+        }
       })
     }
   }
@@ -138,22 +307,23 @@ function WaveformPlayer({ audioData, duration, noteId }) {
   const handleWaveformClick = (e) => {
     e.stopPropagation()
     e.preventDefault()
-    
-    if (!audioRef.current || !waveformRef.current || totalDuration <= 0) return
-    
+
+    if (!audioRef.current || !waveformRef.current || !isReady || totalDuration <= 0) return
+
     const rect = waveformRef.current.getBoundingClientRect()
+    if (!rect.width || !Number.isFinite(rect.width)) return
+
     const clickX = e.clientX - rect.left
     const percentage = Math.max(0, Math.min(1, clickX / rect.width))
     const newTime = percentage * totalDuration
-    
-    console.log('Seeking to:', newTime, 'of', totalDuration)
-    
+    if (!Number.isFinite(newTime)) return
+
     audioRef.current.currentTime = newTime
     setCurrentTime(newTime)
   }
 
   const formatTime = (seconds) => {
-    if (!seconds || isNaN(seconds)) return '0:00'
+    if (!seconds || Number.isNaN(seconds)) return '0:00'
     const mins = Math.floor(seconds / 60)
     const secs = Math.floor(seconds % 60)
     return `${mins}:${secs.toString().padStart(2, '0')}`
@@ -161,23 +331,32 @@ function WaveformPlayer({ audioData, duration, noteId }) {
 
   // Calculate progress percentage
   const progress = totalDuration > 0 ? (currentTime / totalDuration) * 100 : 0
+  const canPlayOrLoad = effectiveAudioData ? isReady : Boolean(hasAudio && onLoadAudio)
 
   return (
-    <div 
-      className={`waveform-player ${isPlaying ? 'playing' : ''}`} 
+    <div
+      className={`waveform-player ${isPlaying ? 'playing' : ''}`}
       onClick={(e) => e.stopPropagation()}
     >
       {/* Play/Pause Button */}
-      <button 
-        className="waveform-play-btn" 
+      <button
+        type="button"
+        className="waveform-play-btn"
         onClick={togglePlay}
-        disabled={!isReady}
+        disabled={isLoadingAudio || !canPlayOrLoad}
+        aria-label={isLoadingAudio ? 'Loading audio' : (isPlaying ? 'Pause' : 'Play')}
       >
-        {isPlaying ? <Pause size={16} /> : <Play size={16} />}
+        {isLoadingAudio ? (
+          <Loader2 size={16} className="spin" />
+        ) : isPlaying ? (
+          <Pause size={16} />
+        ) : (
+          <Play size={16} />
+        )}
       </button>
 
       {/* Waveform Bar - Click to seek */}
-      <div 
+      <div
         className="waveform-track"
         ref={waveformRef}
         onClick={handleWaveformClick}
@@ -195,10 +374,10 @@ function WaveformPlayer({ audioData, duration, noteId }) {
             )
           })}
         </div>
-        
+
         {/* Playhead indicator */}
-        <div 
-          className="waveform-playhead" 
+        <div
+          className="waveform-playhead"
           style={{ left: `${Math.min(100, progress)}%` }}
         />
       </div>

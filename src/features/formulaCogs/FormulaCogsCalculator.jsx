@@ -37,6 +37,7 @@ const PHASE_OPTIONS = [
 function FormulaCogsCalculator() {
   const {
     state,
+    isLoading,
     isRemoteMode,
     syncStatus,
     syncNotice,
@@ -177,7 +178,7 @@ function FormulaCogsCalculator() {
       name: newMaterial.name,
       packQty: newMaterial.packQty,
       unit: newMaterial.unit,
-      density: newMaterial.unit === 'ml' ? newMaterial.density : 1.0,
+      density: newMaterial.density,
       packPrice: newMaterial.packPrice,
     })
     if (createdId) {
@@ -227,7 +228,12 @@ function FormulaCogsCalculator() {
         </div>
 
         <div className="fc-header-actions">
-          {isRemoteMode && syncStatus === 'saving' && (
+          {isRemoteMode && isLoading && (
+            <span className="badge badge-default" role="status" aria-live="polite">
+              Loading...
+            </span>
+          )}
+          {isRemoteMode && !isLoading && syncStatus === 'saving' && (
             <span className="badge badge-default" role="status" aria-live="polite">
               Saving...
             </span>
@@ -380,7 +386,7 @@ function FormulaCogsCalculator() {
 
           {showAddMaterialForm && (
             <form
-              className={`fc-add-material-form ${newMaterial.unit === 'ml' ? 'fc-with-density' : ''}`}
+              className="fc-add-material-form fc-with-density"
               onSubmit={handleAddCustomMaterial}
             >
               <div className="fc-field">
@@ -417,20 +423,18 @@ function FormulaCogsCalculator() {
                   <option value="ml">ml (Volume)</option>
                 </select>
               </div>
-              {newMaterial.unit === 'ml' && (
-                <div className="fc-field">
-                  <label htmlFor="fc-new-mat-density">Density (g/ml)</label>
-                  <input
-                    id="fc-new-mat-density"
-                    type="number"
-                    min="0.01"
-                    step="any"
-                    required
-                    value={newMaterial.density}
-                    onChange={(e) => setNewMaterial((prev) => ({ ...prev, density: e.target.value }))}
-                  />
-                </div>
-              )}
+              <div className="fc-field">
+                <label htmlFor="fc-new-mat-density">Density (g/ml)</label>
+                <input
+                  id="fc-new-mat-density"
+                  type="number"
+                  min="0.01"
+                  step="any"
+                  required
+                  value={newMaterial.density}
+                  onChange={(e) => setNewMaterial((prev) => ({ ...prev, density: e.target.value }))}
+                />
+              </div>
               <div className="fc-field">
                 <label htmlFor="fc-new-mat-price">Pack Price (EGP)</label>
                 <input
@@ -547,28 +551,22 @@ function FormulaCogsCalculator() {
                         </div>
                       </td>
                       <td>
-                        {mat.unit === 'ml' ? (
-                          <div className="fc-price-edit-wrap">
-                            <input
-                              type="number"
-                              min="0.01"
-                              step="any"
-                              className="fc-cell-input fc-num-input"
-                              aria-label={`Density in g/ml for ${mat.name}`}
-                              value={mat.density ?? 1.0}
-                              onChange={handleNumChange((val) => updateMaterial(mat.id, { density: val }))}
-                              onBlur={() => {
-                                const clean = toPositiveDensity(mat.density, 1.0)
-                                updateMaterial(mat.id, { density: clean })
-                              }}
-                            />
-                            <span className="fc-Input-suffix">g/ml</span>
-                          </div>
-                        ) : (
-                          <span className="fc-muted-dash" aria-label="Not applicable for gram-bought material">
-                            —
-                          </span>
-                        )}
+                        <div className="fc-price-edit-wrap">
+                          <input
+                            type="number"
+                            min="0.01"
+                            step="any"
+                            className="fc-cell-input fc-num-input"
+                            aria-label={`Density in g/ml for ${mat.name}`}
+                            value={mat.density ?? 1.0}
+                            onChange={handleNumChange((val) => updateMaterial(mat.id, { density: val }))}
+                            onBlur={() => {
+                              const clean = toPositiveDensity(mat.density, 1.0)
+                              updateMaterial(mat.id, { density: clean })
+                            }}
+                          />
+                          <span className="fc-Input-suffix">g/ml</span>
+                        </div>
                       </td>
                       <td className="fc-mono">
                         <strong className="fc-gold-text">{costPerGram.toFixed(3)} EGP/g</strong>
@@ -967,15 +965,20 @@ function FormulaCogsCalculator() {
                           <input
                             type="number"
                             min="0"
+                            max="100"
                             step="any"
                             className="fc-cell-input fc-num-input"
                             aria-label={`Percentage for ${matName}`}
                             value={row.pct}
                             onChange={handleNumChange((val) =>
-                              updateFormulaRow(activeProduct.id, row.rowId, { pct: val }),
+                              updateFormulaRow(activeProduct.id, row.rowId, {
+                                pct: val === '' ? '' : Math.min(100, val),
+                              }),
                             )}
                             onBlur={handleNumBlur(row.pct, (val) =>
-                              updateFormulaRow(activeProduct.id, row.rowId, { pct: val }),
+                              updateFormulaRow(activeProduct.id, row.rowId, {
+                                pct: Math.min(100, val),
+                              }),
                             )}
                           />
                         </td>

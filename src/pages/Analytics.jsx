@@ -1,32 +1,46 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
 import api from '../api'
-import { 
-  ArrowLeft, MapPin, BarChart3, 
-  Package, DollarSign, Percent, User, Loader2, AlertCircle 
+import {
+  ArrowLeft, MapPin, BarChart3,
+  Package, DollarSign, Percent, Loader2, AlertCircle
 } from 'lucide-react'
+import { formatApiError, isAbortError, parseUtcDate } from '../utils/pageHelpers'
 import './Analytics.css'
+
+const formatShortDate = (dateStr) => {
+  const parsed = parseUtcDate(dateStr)
+  if (!parsed) return dateStr || ''
+  return parsed.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    timeZone: 'UTC'
+  })
+}
 
 function AnalyticsPage() {
   const navigate = useNavigate()
+  const abortRef = useRef(null)
+  const fetchSeqRef = useRef(0)
+
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
   const [hoveredStatus, setHoveredStatus] = useState(null)
   const [hoveredTrend, setHoveredTrend] = useState(null)
 
-  useEffect(() => {
-    fetchAnalytics()
-  }, [])
+  const fetchAnalytics = useCallback(async () => {
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    const seq = ++fetchSeqRef.current
 
-  const fetchAnalytics = async () => {
     setLoading(true)
     setError(null)
     try {
-      const response = await api.get('/api/analytics')
-      console.log('Analytics response:', response.data)
-      
-      // Handle response - create defaults if empty
+      const response = await api.get('/api/analytics', { signal: controller.signal })
+      if (seq !== fetchSeqRef.current) return
+
       const responseData = response.data || {}
       setData({
         status_distribution: responseData.status_distribution || [],
@@ -42,13 +56,33 @@ function AnalyticsPage() {
         }
       })
     } catch (err) {
+      if (isAbortError(err) || seq !== fetchSeqRef.current) return
       console.error('Failed to fetch analytics:', err)
-      const errorMsg = err.response?.data?.detail || err.message || 'Failed to load analytics'
-      setError(errorMsg)
+      setError(formatApiError(err, 'Failed to load analytics'))
     } finally {
-      setLoading(false)
+      if (seq === fetchSeqRef.current) {
+        setLoading(false)
+      }
     }
-  }
+  }, [])
+
+  useEffect(() => {
+    fetchAnalytics()
+    return () => {
+      abortRef.current?.abort()
+    }
+  }, [fetchAnalytics])
+
+  // Sort status_distribution descending once for both donut chart and legend
+  const sortedStatusDistribution = useMemo(() => {
+    if (!data?.status_distribution?.length) return []
+    return [...data.status_distribution].sort((a, b) => (b.count || 0) - (a.count || 0))
+  }, [data])
+
+  const totalStatusCount = useMemo(
+    () => sortedStatusDistribution.reduce((sum, s) => sum + (s.count || 0), 0),
+    [sortedStatusDistribution]
+  )
 
   // Calculate max for scaling charts
   const maxCityCount = useMemo(() => {
@@ -69,7 +103,6 @@ function AnalyticsPage() {
       return `M 0 ${y} L ${width} ${y}`
     }
 
-    // Helper to get coordinates
     const getCoords = (index) => {
       const point = points[index]
       const x = (index / (points.length - 1)) * width
@@ -77,21 +110,17 @@ function AnalyticsPage() {
       return [x, y]
     }
 
-    // Start path
     const [startX, startY] = getCoords(0)
     let d = `M ${startX} ${startY}`
 
-    // Add curve segments
     for (let i = 0; i < points.length - 1; i++) {
       const [x0, y0] = getCoords(i)
       const [x1, y1] = getCoords(i + 1)
-      
-      // Control points for smooth curve (cubic bezier)
-      // Use 20% of the distance as control point offset
+
       const cp1x = x0 + (x1 - x0) * 0.2
-      const cp1y = y0 
+      const cp1y = y0
       const cp2x = x1 - (x1 - x0) * 0.2
-      const cp2y = y1 
+      const cp2y = y1
 
       d += ` C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${x1} ${y1}`
     }
@@ -137,6 +166,8 @@ function AnalyticsPage() {
     )
   }
 
+  const dailyTrends = data?.daily_trends || []
+
   return (
     <div className="analytics-page">
       {/* Header */}
@@ -162,7 +193,7 @@ function AnalyticsPage() {
             <span className="summary-value">{(data?.summary?.total_shipments || 0).toLocaleString()}</span>
           </div>
         </div>
-        
+
         <div className="summary-card">
           <div className="summary-icon accent">
             <DollarSign size={24} />
@@ -172,7 +203,7 @@ function AnalyticsPage() {
             <span className="summary-value">{(data?.summary?.total_value || 0).toLocaleString()} EGP</span>
           </div>
         </div>
-        
+
         <div className="summary-card">
           <div className="summary-icon success">
             <Percent size={24} />
@@ -193,52 +224,45 @@ function AnalyticsPage() {
             <span className="chart-subtitle">Shipments by status</span>
           </div>
           <div className="chart-content">
-            {data?.status_distribution?.length > 0 ? (
+            {sortedStatusDistribution.length > 0 ? (
               <>
                 <div className="pie-chart-container donut-chart-container">
                   <svg viewBox="0 0 200 200" className="pie-chart donut-chart">
                     {(() => {
-                      const total = data.status_distribution.reduce((sum, s) => sum + s.count, 0)
-                      if (total === 0) return null
+                      if (totalStatusCount === 0) return null
                       let currentAngle = 0
-                      
-                      // Sort by count for better visual
-                      const sortedData = [...data.status_distribution].sort((a, b) => b.count - a.count)
-                      
-                      return sortedData.map((item, idx) => {
-                        const percentage = (item.count / total) * 100
+
+                      return sortedStatusDistribution.map((item) => {
+                        const percentage = (item.count / totalStatusCount) * 100
                         const angle = (percentage / 100) * 360
                         const safeAngle = Math.min(angle, 359.99)
-                        
+
                         const startAngle = currentAngle
                         const endAngle = currentAngle + safeAngle
                         currentAngle += angle
-                        
-                        // Donut calculation
+
                         const innerRadius = 55
                         const outerRadius = 90
-                        const hoverRadius = 95 // Expanded on hover
-                        
+                        const hoverRadius = 95
+
                         const isHovered = hoveredStatus?.status === item.status
                         const radius = isHovered ? hoverRadius : outerRadius
-                        
+
                         const startRad = (startAngle - 90) * (Math.PI / 180)
                         const endRad = (endAngle - 90) * (Math.PI / 180)
-                        
-                        // Outer arc
+
                         const x1 = 100 + radius * Math.cos(startRad)
                         const y1 = 100 + radius * Math.sin(startRad)
                         const x2 = 100 + radius * Math.cos(endRad)
                         const y2 = 100 + radius * Math.sin(endRad)
-                        
-                        // Inner arc
+
                         const x3 = 100 + innerRadius * Math.cos(endRad)
                         const y3 = 100 + innerRadius * Math.sin(endRad)
                         const x4 = 100 + innerRadius * Math.cos(startRad)
                         const y4 = 100 + innerRadius * Math.sin(startRad)
-                        
+
                         const largeArc = angle > 180 ? 1 : 0
-                        
+
                         const pathData = [
                           `M ${x1} ${y1}`,
                           `A ${radius} ${radius} 0 ${largeArc} 1 ${x2} ${y2}`,
@@ -246,18 +270,19 @@ function AnalyticsPage() {
                           `A ${innerRadius} ${innerRadius} 0 ${largeArc} 0 ${x4} ${y4}`,
                           'Z'
                         ].join(' ')
-                        
+
                         return (
-                          <g key={idx} 
-                             onMouseEnter={() => setHoveredStatus({ ...item, percentage })}
-                             onMouseLeave={() => setHoveredStatus(null)}
-                             style={{ cursor: 'pointer' }}
+                          <g
+                            key={item.status}
+                            onMouseEnter={() => setHoveredStatus({ ...item, percentage })}
+                            onMouseLeave={() => setHoveredStatus(null)}
+                            style={{ cursor: 'pointer' }}
                           >
-                            <path 
+                            <path
                               d={pathData}
                               fill={getStatusChartColor(item.status)}
                               className="donut-segment"
-                              style={{ 
+                              style={{
                                 transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
                                 filter: isHovered ? 'drop-shadow(0 4px 6px rgba(0,0,0,0.2))' : 'none',
                                 opacity: hoveredStatus && !isHovered ? 0.6 : 1
@@ -267,7 +292,7 @@ function AnalyticsPage() {
                         )
                       })
                     })()}
-                    
+
                     {/* Center Text */}
                     <foreignObject x="40" y="40" width="120" height="120" style={{ pointerEvents: 'none' }}>
                       <div className="donut-center-text">
@@ -278,7 +303,7 @@ function AnalyticsPage() {
                           </>
                         ) : (
                           <>
-                            <span className="center-value">{data.status_distribution.reduce((a,b) => a + b.count, 0)}</span>
+                            <span className="center-value">{totalStatusCount}</span>
                             <span className="center-label">Total</span>
                           </>
                         )}
@@ -287,22 +312,22 @@ function AnalyticsPage() {
                   </svg>
                 </div>
                 <div className="chart-legend">
-                  {data.status_distribution.slice(0, 5).map((item, idx) => (
-                    <div 
-                      key={idx} 
+                  {sortedStatusDistribution.slice(0, 5).map((item) => (
+                    <div
+                      key={item.status}
                       className="legend-item"
                       onMouseEnter={() => {
-                        const total = data.status_distribution.reduce((sum, s) => sum + s.count, 0)
-                        setHoveredStatus({ ...item, percentage: (item.count / total) * 100 })
+                        const percentage = totalStatusCount > 0 ? (item.count / totalStatusCount) * 100 : 0
+                        setHoveredStatus({ ...item, percentage })
                       }}
                       onMouseLeave={() => setHoveredStatus(null)}
-                      style={{ 
+                      style={{
                         opacity: hoveredStatus && hoveredStatus.status !== item.status ? 0.5 : 1,
                         cursor: 'pointer'
                       }}
                     >
-                      <span 
-                        className="legend-dot" 
+                      <span
+                        className="legend-dot"
                         style={{ background: getStatusChartColor(item.status) }}
                       />
                       <span className="legend-label">{item.status}</span>
@@ -327,15 +352,15 @@ function AnalyticsPage() {
             {data?.top_cities?.length > 0 ? (
               <div className="bar-chart">
                 {data.top_cities.slice(0, 8).map((city, idx) => (
-                  <div key={idx} className="bar-item">
+                  <div key={city.city || idx} className="bar-item">
                     <div className="bar-label">
                       <MapPin size={14} />
                       <span>{city.city}</span>
                     </div>
                     <div className="bar-track">
-                      <div 
+                      <div
                         className="bar-fill"
-                        style={{ 
+                        style={{
                           width: `${(city.count / maxCityCount) * 100}%`,
                           background: `hsl(${220 - idx * 15}, 70%, 55%)`
                         }}
@@ -356,31 +381,33 @@ function AnalyticsPage() {
           <div className="chart-header">
             <h3>Daily Shipment Trends</h3>
             <span className="chart-subtitle">
-              {data?.daily_trends?.length > 0 
-                ? `${new Date(data.daily_trends[0].date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} - ${new Date(data.daily_trends[data.daily_trends.length - 1].date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`
+              {dailyTrends.length > 0
+                ? `${formatShortDate(dailyTrends[0].date)} - ${formatShortDate(dailyTrends[dailyTrends.length - 1].date)}`
                 : 'Last 30 days'}
             </span>
           </div>
           <div className="chart-content">
             <div className="trend-chart-container">
-              {data?.daily_trends?.length > 0 ? (
-                <div 
+              {dailyTrends.length > 0 ? (
+                <div
                   className="area-chart-wrapper"
                   onMouseMove={(e) => {
                     const rect = e.currentTarget.getBoundingClientRect()
+                    const totalPoints = dailyTrends.length
+                    if (!rect.width || totalPoints === 0) return
                     const x = e.clientX - rect.left
-                    const totalPoints = data.daily_trends.length
-                    const index = Math.min(
-                      Math.max(0, Math.floor((x / rect.width) * totalPoints)),
-                      totalPoints - 1
-                    )
-                    setHoveredTrend({ ...data.daily_trends[index], index })
+                    const index = totalPoints === 1
+                      ? 0
+                      : Math.min(totalPoints - 1, Math.max(0, Math.round((x / rect.width) * (totalPoints - 1))))
+                    const point = dailyTrends[index]
+                    if (!point) return
+                    setHoveredTrend({ ...point, index })
                   }}
                   onMouseLeave={() => setHoveredTrend(null)}
                 >
-                  <svg 
-                    viewBox="0 0 800 200" 
-                    className="area-chart" 
+                  <svg
+                    viewBox="0 0 800 200"
+                    className="area-chart"
                     preserveAspectRatio="none"
                   >
                     <defs>
@@ -392,28 +419,28 @@ function AnalyticsPage() {
 
                     {/* Grid lines (horizontal) */}
                     {[0, 1, 2, 3, 4].map(i => (
-                      <line 
-                        key={i} 
-                        x1="0" 
-                        y1={i * 50} 
-                        x2="800" 
-                        y2={i * 50} 
-                        stroke="hsl(var(--border))" 
-                        strokeWidth="1" 
-                        strokeDasharray="4 4" 
+                      <line
+                        key={i}
+                        x1="0"
+                        y1={i * 50}
+                        x2="800"
+                        y2={i * 50}
+                        stroke="hsl(var(--border))"
+                        strokeWidth="1"
+                        strokeDasharray="4 4"
                         opacity="0.5"
                       />
                     ))}
 
                     {/* Area path */}
                     <path
-                      d={`${getSmoothPath(data.daily_trends, 200, 800)} L 800 200 L 0 200 Z`}
+                      d={`${getSmoothPath(dailyTrends, 200, 800)} L 800 200 L 0 200 Z`}
                       fill="url(#chartGradient)"
                     />
 
                     {/* Line path */}
                     <path
-                      d={getSmoothPath(data.daily_trends, 200, 800)}
+                      d={getSmoothPath(dailyTrends, 200, 800)}
                       fill="none"
                       stroke="hsl(var(--primary))"
                       strokeWidth="3"
@@ -424,7 +451,7 @@ function AnalyticsPage() {
                     {/* Active Point */}
                     {hoveredTrend && (
                       <circle
-                        cx={(data.daily_trends.length > 1 ? hoveredTrend.index / (data.daily_trends.length - 1) : 0.5) * 800}
+                        cx={(dailyTrends.length > 1 ? hoveredTrend.index / (dailyTrends.length - 1) : 0.5) * 800}
                         cy={200 - (hoveredTrend.count / maxDailyCount) * 200}
                         r="6"
                         fill="hsl(var(--background))"
@@ -434,18 +461,18 @@ function AnalyticsPage() {
                       />
                     )}
                   </svg>
-                  
+
                   {/* Tooltip */}
                   {hoveredTrend && (
-                    <div 
+                    <div
                       className="chart-tooltip"
-                      style={{ 
-                        left: `${(data.daily_trends.length > 1 ? hoveredTrend.index / (data.daily_trends.length - 1) : 0.5) * 100}%`,
-                        top: `${Math.max(10, 200 - (hoveredTrend.count / maxDailyCount) * 200 - 60)}px` 
+                      style={{
+                        left: `${(dailyTrends.length > 1 ? hoveredTrend.index / (dailyTrends.length - 1) : 0.5) * 100}%`,
+                        top: `${Math.max(10, 200 - (hoveredTrend.count / maxDailyCount) * 200 - 60)}px`
                       }}
                     >
                       <div className="tooltip-date">
-                        {new Date(hoveredTrend.date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
+                        {formatShortDate(hoveredTrend.date)}
                       </div>
                       <div className="tooltip-value">
                         <div className="tooltip-dot"></div>
@@ -457,14 +484,14 @@ function AnalyticsPage() {
 
                   {/* X-Axis Labels */}
                   <div className="chart-x-axis">
-                    {data.daily_trends.map((day, idx) => (
-                      idx % Math.max(1, Math.ceil(data.daily_trends.length / 8)) === 0 && (
-                        <div 
-                          key={idx} 
+                    {dailyTrends.map((day, idx) => (
+                      idx % Math.max(1, Math.ceil(dailyTrends.length / 8)) === 0 && (
+                        <div
+                          key={day.date || idx}
                           className="x-label"
-                          style={{ left: `${(data.daily_trends.length > 1 ? idx / (data.daily_trends.length - 1) : 0.5) * 100}%` }}
+                          style={{ left: `${(dailyTrends.length > 1 ? idx / (dailyTrends.length - 1) : 0.5) * 100}%` }}
                         >
-                          {new Date(day.date + 'T00:00:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}
+                          {formatShortDate(day.date)}
                         </div>
                       )
                     ))}

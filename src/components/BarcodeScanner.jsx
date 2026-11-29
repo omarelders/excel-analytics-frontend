@@ -1,16 +1,35 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
-import { X, Camera, Zap, ZapOff } from 'lucide-react';
+import { X, Zap, ZapOff } from 'lucide-react';
 import './BarcodeScanner.css';
 
 const BarcodeScanner = ({ onScan, onClose }) => {
   const scannerRef = useRef(null);
+  const onScanRef = useRef(onScan);
+  const hasScannedRef = useRef(false);
+  const flashOnRef = useRef(false);
   const [flashOn, setFlashOn] = useState(false);
   const [cameraError, setCameraError] = useState(null);
 
   useEffect(() => {
+    onScanRef.current = onScan;
+  }, [onScan]);
+
+  useEffect(() => {
     let isMounted = true;
-    let html5QrCode;
+    hasScannedRef.current = false;
+    flashOnRef.current = false;
+
+    const html5QrCode = new Html5Qrcode('reader');
+    scannerRef.current = html5QrCode;
+
+    const safeClear = (instance) => {
+      try {
+        instance.clear();
+      } catch {
+        // Ignore clear errors if container is already detached
+      }
+    };
 
     const startScanner = async () => {
       try {
@@ -24,44 +43,56 @@ const BarcodeScanner = ({ onScan, onClose }) => {
           Html5QrcodeSupportedFormats.UPC_E,
         ];
 
-        html5QrCode = new Html5Qrcode("reader");
-        scannerRef.current = html5QrCode;
-
         const config = {
           fps: 10,
           qrbox: { width: 280, height: 280 },
           aspectRatio: 1.0,
-          formatsToSupport: formatsToSupport
+          formatsToSupport,
         };
 
         await html5QrCode.start(
-          { facingMode: "environment" },
+          { facingMode: 'environment' },
           config,
           (decodedText) => {
-            // Success callback
+            // Prevent duplicate onScan emissions while stop() is pending
+            if (hasScannedRef.current) return;
+            hasScannedRef.current = true;
+
+            const emitResult = () => {
+              safeClear(html5QrCode);
+              if (isMounted) {
+                onScanRef.current?.(decodedText);
+              }
+            };
+
             if (html5QrCode.isScanning) {
-                html5QrCode.stop().then(() => {
-                    onScan(decodedText);
-                }).catch(err => {
-                    console.error("Failed to stop scanner", err);
-                    onScan(decodedText); // Proceed anyway
+              html5QrCode
+                .stop()
+                .then(emitResult)
+                .catch((err) => {
+                  console.error('Failed to stop scanner', err);
+                  emitResult();
                 });
+            } else {
+              emitResult();
             }
           },
           () => {
-            // Error callback (called frequently, ignore)
+            // Error callback (called frequently on non-matching frames)
           }
         );
 
         if (!isMounted) {
-          html5QrCode.stop().catch(() => {});
-          return;
+          if (html5QrCode.isScanning) {
+            html5QrCode.stop().catch(() => {}).finally(() => safeClear(html5QrCode));
+          } else {
+            safeClear(html5QrCode);
+          }
         }
-
       } catch (err) {
-        console.error("Error starting scanner scan:", err);
+        console.error('Error starting scanner scan:', err);
         if (isMounted) {
-          setCameraError("Could not access camera. Please ensure you have granted permission.");
+          setCameraError('Could not access camera. Please ensure you have granted permission.');
         }
       }
     };
@@ -70,21 +101,38 @@ const BarcodeScanner = ({ onScan, onClose }) => {
 
     return () => {
       isMounted = false;
-      if (scannerRef.current && scannerRef.current.isScanning) {
-        scannerRef.current.stop().catch(console.error);
+      const instance = scannerRef.current;
+      scannerRef.current = null;
+      if (instance) {
+        if (instance.isScanning) {
+          instance.stop().catch(console.error).finally(() => safeClear(instance));
+        } else {
+          safeClear(instance);
+        }
       }
     };
-  }, [onScan]);
+  }, []);
 
   const toggleFlash = async () => {
-    if (!scannerRef.current) return;
+    const instance = scannerRef.current;
+    if (!instance || !instance.isScanning) return;
     try {
-       await scannerRef.current.applyVideoConstraints({
-         advanced: [{ torch: !flashOn }]
-       });
-       setFlashOn(!flashOn);
+      const capabilities =
+        typeof instance.getRunningTrackCapabilities === 'function'
+          ? instance.getRunningTrackCapabilities()
+          : null;
+      if (capabilities && !capabilities.torch) {
+        return;
+      }
+
+      const nextFlash = !flashOnRef.current;
+      await instance.applyVideoConstraints({
+        advanced: [{ torch: nextFlash }],
+      });
+      flashOnRef.current = nextFlash;
+      setFlashOn(nextFlash);
     } catch (err) {
-       console.error("Flash toggle failed", err);
+      console.error('Flash toggle failed', err);
     }
   };
 
@@ -97,22 +145,22 @@ const BarcodeScanner = ({ onScan, onClose }) => {
             <X size={24} />
           </button>
         </div>
-        
+
         <div id="reader" className="scanner-view"></div>
-        
+
         {cameraError && (
-            <div className="camera-error">
-                <p>{cameraError}</p>
-            </div>
+          <div className="camera-error">
+            <p>{cameraError}</p>
+          </div>
         )}
-        
+
         <div className="scanner-controls">
-           <button onClick={toggleFlash} className="control-btn" title="Toggle Flash">
-             {flashOn ? <Zap size={24} fill="currentColor" /> : <ZapOff size={24} />}
-           </button>
-           <div className="scanner-instruction">
-             Point at a tracking number
-           </div>
+          <button onClick={toggleFlash} className="control-btn" title="Toggle Flash">
+            {flashOn ? <Zap size={24} fill="currentColor" /> : <ZapOff size={24} />}
+          </button>
+          <div className="scanner-instruction">
+            Point at a tracking number
+          </div>
         </div>
       </div>
     </div>

@@ -72,6 +72,7 @@ const MIRROR = path.join(ROOT, 'node_modules', '.cache', 'offline-queue-mirror')
 
 /** The modules on the offline queue path, in dependency order. */
 const MODULES = [
+  'src/utils/errorFormat.js',
   'src/utils/cachePurge.js',
   'src/utils/sessionIdentity.js',
   'src/config/apiBaseUrl.js',

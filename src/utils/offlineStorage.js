@@ -3,27 +3,67 @@ import { currentSessionIdentity, isQueuedUnderCurrentSession } from './sessionId
 
 const DB_NAME = 'gold-road-db';
 const DB_VERSION = 1;
+const CACHED_DATA_STORES = ['shipments', 'orders', 'analytics'];
+const SENSITIVE_HEADER_NAMES = new Set([
+  'authorization',
+  'cookie',
+  'set-cookie',
+  'x-csrf-token',
+  'x-auth-token',
+]);
+
+let dbPromise = null;
 
 export const initDB = async () => {
-  return openDB(DB_NAME, DB_VERSION, {
-    upgrade(db) {
-      // Stores for cached data
-      if (!db.objectStoreNames.contains('shipments')) {
-        db.createObjectStore('shipments', { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains('orders')) {
-        db.createObjectStore('orders', { keyPath: 'id' });
-      }
-      if (!db.objectStoreNames.contains('analytics')) {
-        db.createObjectStore('analytics'); // Key-value store
-      }
-      
-      // Store for pending sync requests
-      if (!db.objectStoreNames.contains('syncQueue')) {
-        db.createObjectStore('syncQueue', { keyPath: 'id', autoIncrement: true });
-      }
-    },
-  });
+  if (!dbPromise) {
+    dbPromise = openDB(DB_NAME, DB_VERSION, {
+      upgrade(db) {
+        // Stores for cached data
+        if (!db.objectStoreNames.contains('shipments')) {
+          db.createObjectStore('shipments', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('orders')) {
+          db.createObjectStore('orders', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('analytics')) {
+          db.createObjectStore('analytics'); // Key-value store
+        }
+
+        // Store for pending sync requests
+        if (!db.objectStoreNames.contains('syncQueue')) {
+          db.createObjectStore('syncQueue', { keyPath: 'id', autoIncrement: true });
+        }
+      },
+      blocked() {
+        dbPromise = null;
+      },
+      blocking() {
+        dbPromise = null;
+      },
+      terminated() {
+        dbPromise = null;
+      },
+    })
+      .then((db) => {
+        if (typeof db.addEventListener === 'function') {
+          db.addEventListener('close', () => {
+            dbPromise = null;
+          });
+          db.addEventListener('versionchange', () => {
+            if (typeof db.close === 'function') {
+              db.close();
+            }
+            dbPromise = null;
+          });
+        }
+        return db;
+      })
+      .catch((error) => {
+        dbPromise = null;
+        throw error;
+      });
+  }
+  return dbPromise;
 };
 
 /**
@@ -166,14 +206,14 @@ export const RETRY_BACKOFF_MAX_MS = 60000;
 export const addToSyncQueue = async (request) => {
   const data = await toQueueablePayload(request.data);
 
-  // Sanitize headers to ensure session tokens/credentials are not persisted to disk
-  const safeHeaders = { ...(request.headers || {}) };
-  delete safeHeaders.Authorization;
-  delete safeHeaders.authorization;
-  delete safeHeaders.Cookie;
-  delete safeHeaders.cookie;
-  delete safeHeaders['x-auth-token'];
-  delete safeHeaders['X-Auth-Token'];
+  // Sanitize headers case-insensitively so session credentials are never persisted to disk
+  const safeHeaders = {};
+  for (const [key, value] of Object.entries(request.headers || {})) {
+    if (SENSITIVE_HEADER_NAMES.has(key.toLowerCase())) {
+      continue;
+    }
+    safeHeaders[key] = value;
+  }
 
   const entry = {
     url: request.url,
@@ -284,6 +324,20 @@ export const cacheData = async (storeName, data) => {
 export const getCachedData = async (storeName) => {
   const db = await initDB();
   return db.getAll(storeName);
+};
+
+// Clear cached read stores only, preserving syncQueue for session-scoped discard
+export const clearCachedOfflineStores = async () => {
+  try {
+    const db = await initDB();
+    for (const store of CACHED_DATA_STORES) {
+      if (db.objectStoreNames.contains(store)) {
+        await db.clear(store);
+      }
+    }
+  } catch (e) {
+    console.error('Failed to clear cached offline stores:', e);
+  }
 };
 
 // Clear sensitive offline data stores

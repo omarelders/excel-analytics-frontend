@@ -57,7 +57,7 @@ const OfflineIndicator = () => {
         )}
         {online && pending > 0 && (
           <button
-            onClick={() => flushSyncQueue()}
+            onClick={() => flushSyncQueue().catch((err) => console.error('Failed to flush sync queue:', err))}
             disabled={isSyncing}
             style={{
               background: 'rgba(255,255,255,0.2)',
@@ -96,7 +96,7 @@ const OfflineIndicator = () => {
               ))}
             </ul>
             <button
-              onClick={() => retryFailedSyncQueue()}
+              onClick={() => retryFailedSyncQueue().catch((err) => console.error('Failed to retry sync queue:', err))}
               disabled={isSyncing}
               style={{
                 background: 'rgba(255,255,255,0.2)',

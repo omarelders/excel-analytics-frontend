@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Bell, BellOff, Info } from 'lucide-react';
 import { checkSubscription, subscribeToPush, unsubscribeFromPush } from '../utils/pushNotifications';
 
@@ -7,36 +7,66 @@ const NotificationPrompt = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [showIosInstructions, setShowIosInstructions] = useState(false);
+  const isMountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
 
   useEffect(() => {
-    checkSubscription().then(setIsSubscribed).catch(() => setIsSubscribed(false));
-    
+    isMountedRef.current = true;
+    let cancelled = false;
+    const seq = ++requestSeqRef.current;
+
+    checkSubscription()
+      .then((subscribed) => {
+        if (!cancelled && isMountedRef.current && seq === requestSeqRef.current) {
+          setIsSubscribed(Boolean(subscribed));
+        }
+      })
+      .catch(() => {
+        if (!cancelled && isMountedRef.current && seq === requestSeqRef.current) {
+          setIsSubscribed(false);
+        }
+      });
+
     // Check if iOS
     const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
     // Check if standalone (installed)
     const isStandalone = window.matchMedia('(display-mode: standalone)').matches;
-    
+
     if (isIOS && !isStandalone) {
-        setShowIosInstructions(true);
+      setShowIosInstructions(true);
     }
+
+    return () => {
+      cancelled = true;
+      isMountedRef.current = false;
+      requestSeqRef.current += 1;
+    };
   }, []);
 
   const handleToggle = async () => {
+    if (loading) return;
+    const seq = ++requestSeqRef.current;
+    const targetState = !isSubscribed;
     setLoading(true);
     setError('');
     try {
-      if (isSubscribed) {
+      if (!targetState) {
         await unsubscribeFromPush();
-        setIsSubscribed(false);
       } else {
         await subscribeToPush();
-        setIsSubscribed(true);
+      }
+      if (isMountedRef.current && seq === requestSeqRef.current) {
+        setIsSubscribed(targetState);
       }
     } catch (err) {
       console.error(err);
-      setError('Failed to update subscription. Ensure you have dismissed any browser permission blocks.');
+      if (isMountedRef.current && seq === requestSeqRef.current) {
+        setError('Failed to update subscription. Ensure you have dismissed any browser permission blocks.');
+      }
     } finally {
-      setLoading(false);
+      if (isMountedRef.current && seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 

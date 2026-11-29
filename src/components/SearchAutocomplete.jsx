@@ -92,13 +92,18 @@ function SearchAutocomplete({
     }, debounceMs)
   }
 
-  // Handle suggestion selection
-  const handleSelect = (suggestion) => {
+  const cancelPendingSuggestions = () => {
     if (debounceTimer.current) {
       clearTimeout(debounceTimer.current)
+      debounceTimer.current = null
     }
     requestIdRef.current += 1
     setIsLoading(false)
+  }
+
+  // Handle suggestion selection
+  const handleSelect = (suggestion) => {
+    cancelPendingSuggestions()
     setInputValue(suggestion.value)
     onInputChange?.(suggestion.value)
     setIsOpen(false)
@@ -107,25 +112,21 @@ function SearchAutocomplete({
   }
 
   // Handle form submit
-  const handleSubmit = (e) => {
-    e.preventDefault()
-    if (debounceTimer.current) {
-      clearTimeout(debounceTimer.current)
-    }
-    requestIdRef.current += 1
-    setIsLoading(false)
+  const submitCurrentInput = () => {
+    cancelPendingSuggestions()
     setIsOpen(false)
     onInputChange?.(inputValue)
     onSearch(inputValue)
   }
 
+  const handleSubmit = (e) => {
+    e.preventDefault()
+    submitCurrentInput()
+  }
+
   // Handle clear
   const handleClear = () => {
-    if (debounceTimer.current) {
-      clearTimeout(debounceTimer.current)
-    }
-    requestIdRef.current += 1
-    setIsLoading(false)
+    cancelPendingSuggestions()
     setInputValue('')
     onInputChange?.('')
     setSuggestions([])
@@ -139,7 +140,7 @@ function SearchAutocomplete({
     if (!isOpen || suggestions.length === 0) {
       if (e.key === 'Enter') {
         e.preventDefault()
-        onSearch(inputValue)
+        submitCurrentInput()
       }
       return
     }
@@ -162,8 +163,7 @@ function SearchAutocomplete({
         if (activeIndex >= 0 && suggestions[activeIndex]) {
           handleSelect(suggestions[activeIndex])
         } else {
-          setIsOpen(false)
-          onSearch(inputValue)
+          submitCurrentInput()
         }
         break
       case 'Escape':
@@ -190,12 +190,14 @@ function SearchAutocomplete({
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [])
 
-  // Cleanup debounce timer
+  // Cleanup debounce timer and invalidate in-flight requests on unmount
   useEffect(() => {
     return () => {
       if (debounceTimer.current) {
         clearTimeout(debounceTimer.current)
+        debounceTimer.current = null
       }
+      requestIdRef.current += 1
     }
   }, [])
 

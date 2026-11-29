@@ -1,11 +1,19 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import api from '../api'
 import { Calendar, Search, Loader2, AlertCircle, X } from 'lucide-react'
 import { getStatusColor } from '../constants/statuses'
 import TableSkeleton from '../components/TableSkeleton'
+import { formatApiError, isAbortError, parseUtcDate } from '../utils/pageHelpers'
 import './OrdersByDay.css'
 
 function OrdersByDayPage() {
+  const daysAbortRef = useRef(null)
+  const ordersAbortRef = useRef(null)
+  const searchAbortRef = useRef(null)
+  const daysSeqRef = useRef(0)
+  const ordersSeqRef = useRef(0)
+  const searchSeqRef = useRef(0)
+
   const [days, setDays] = useState([])
   const [selectedDate, setSelectedDate] = useState(null)
   const [orders, setOrders] = useState([])
@@ -15,95 +23,139 @@ function OrdersByDayPage() {
   const [ordersError, setOrdersError] = useState(null)
   const [searchDate, setSearchDate] = useState('')
   const [searchError, setSearchError] = useState('')
-  
+
   // Global search state
   const [globalSearch, setGlobalSearch] = useState('')
   const [globalSearchInput, setGlobalSearchInput] = useState('')
   const [searchResults, setSearchResults] = useState([])
+  const [searchTotal, setSearchTotal] = useState(0)
   const [searchLoading, setSearchLoading] = useState(false)
   const [isSearchMode, setIsSearchMode] = useState(false)
+
+  const fetchDays = useCallback(async () => {
+    daysAbortRef.current?.abort()
+    const controller = new AbortController()
+    daysAbortRef.current = controller
+    const seq = ++daysSeqRef.current
+
+    setDaysLoading(true)
+    setDaysError(null)
+    try {
+      const res = await api.get('/shipments/days', { signal: controller.signal })
+      if (seq !== daysSeqRef.current) return
+      const daysList = res.data.days || []
+      setDays(daysList)
+      if (daysList.length > 0) {
+        setSelectedDate(daysList[0])
+      }
+    } catch (err) {
+      if (isAbortError(err) || seq !== daysSeqRef.current) return
+      console.error('Failed to fetch days:', err)
+      setDaysError(formatApiError(err, 'Failed to load shipping days'))
+    } finally {
+      if (seq === daysSeqRef.current) {
+        setDaysLoading(false)
+      }
+    }
+  }, [])
+
+  const fetchOrders = useCallback(async (date) => {
+    ordersAbortRef.current?.abort()
+    const controller = new AbortController()
+    ordersAbortRef.current = controller
+    const seq = ++ordersSeqRef.current
+
+    setLoading(true)
+    setOrdersError(null)
+    try {
+      const res = await api.get('/shipments/by-day', {
+        params: { date },
+        signal: controller.signal
+      })
+      if (seq !== ordersSeqRef.current) return
+      setOrders(res.data.data || [])
+    } catch (err) {
+      if (isAbortError(err) || seq !== ordersSeqRef.current) return
+      console.error('Failed to fetch orders:', err)
+      setOrdersError(formatApiError(err, 'Failed to load orders'))
+      setOrders([])
+    } finally {
+      if (seq === ordersSeqRef.current) {
+        setLoading(false)
+      }
+    }
+  }, [])
 
   // Fetch available days on mount
   useEffect(() => {
     fetchDays()
-  }, [])
+    return () => {
+      daysAbortRef.current?.abort()
+      ordersAbortRef.current?.abort()
+      searchAbortRef.current?.abort()
+    }
+  }, [fetchDays])
 
   // Fetch orders when date changes (only if not in search mode)
   useEffect(() => {
     if (selectedDate && !isSearchMode) {
       fetchOrders(selectedDate)
     }
-  }, [selectedDate, isSearchMode])
-
-  const fetchDays = async () => {
-    setDaysLoading(true)
-    setDaysError(null)
-    try {
-      const res = await api.get('/shipments/days')
-      const daysList = res.data.days || []
-      setDays(daysList)
-      // Auto-select most recent day
-      if (daysList.length > 0) {
-        setSelectedDate(daysList[0])
-      }
-    } catch (err) {
-      console.error('Failed to fetch days:', err)
-      setDaysError(err.response?.data?.detail || 'Failed to load shipping days')
-    } finally {
-      setDaysLoading(false)
-    }
-  }
-
-  const fetchOrders = async (date) => {
-    setLoading(true)
-    setOrdersError(null)
-    try {
-      const res = await api.get(`/shipments/by-day?date=${date}`)
-      setOrders(res.data.data || [])
-    } catch (err) {
-      console.error('Failed to fetch orders:', err)
-      setOrdersError(err.response?.data?.detail || 'Failed to load orders')
-      setOrders([])
-    } finally {
-      setLoading(false)
-    }
-  }
+  }, [selectedDate, isSearchMode, fetchOrders])
 
   // Global search function
   const handleGlobalSearch = async (e) => {
     e.preventDefault()
-    if (!globalSearchInput || globalSearchInput.length < 2) {
+    const trimmed = globalSearchInput.trim()
+    if (trimmed.length < 2) {
       setSearchError('Search must be at least 2 characters')
       return
     }
-    
+
+    searchAbortRef.current?.abort()
+    const controller = new AbortController()
+    searchAbortRef.current = controller
+    const seq = ++searchSeqRef.current
+
     setSearchError('')
-    setGlobalSearch(globalSearchInput)
+    setGlobalSearch(trimmed)
     setIsSearchMode(true)
     setSearchLoading(true)
-    
+
     try {
-      const res = await api.get(`/shipments/search?query=${encodeURIComponent(globalSearchInput)}`)
-      setSearchResults(res.data.data || [])
+      const res = await api.get('/shipments/search', {
+        params: { query: trimmed },
+        signal: controller.signal
+      })
+      if (seq !== searchSeqRef.current) return
+      const rows = res.data.data || []
+      const reportedTotal = Number(res.data.total)
+      setSearchResults(rows)
+      setSearchTotal(Number.isFinite(reportedTotal) && reportedTotal >= rows.length ? reportedTotal : rows.length)
     } catch (err) {
+      if (isAbortError(err) || seq !== searchSeqRef.current) return
       console.error('Search failed:', err)
-      setSearchError(err.response?.data?.detail || 'Search failed')
+      setSearchError(formatApiError(err, 'Search failed'))
       setSearchResults([])
+      setSearchTotal(0)
     } finally {
-      setSearchLoading(false)
+      if (seq === searchSeqRef.current) {
+        setSearchLoading(false)
+      }
     }
   }
 
   const clearSearch = () => {
+    searchAbortRef.current?.abort()
+    searchSeqRef.current += 1
     setGlobalSearch('')
     setGlobalSearchInput('')
     setSearchResults([])
+    setSearchTotal(0)
+    setSearchLoading(false)
     setIsSearchMode(false)
     setSearchError('')
-    // Re-fetch orders for selected date
-    if (selectedDate) {
-      fetchOrders(selectedDate)
-    }
+    // Setting isSearchMode(false) triggers the [selectedDate, isSearchMode] effect automatically
   }
 
   // Validate date format (YYYY-MM-DD)
@@ -111,44 +163,51 @@ function OrdersByDayPage() {
     if (!dateStr) return false
     const regex = /^\d{4}-\d{2}-\d{2}$/
     if (!regex.test(dateStr)) return false
-    
+
     const [year, month, day] = dateStr.split('-').map(Number)
-    const date = new Date(year, month - 1, day)
+    const date = new Date(Date.UTC(year, month - 1, day))
     return (
-      date.getFullYear() === year &&
-      date.getMonth() === month - 1 &&
-      date.getDate() === day
+      date.getUTCFullYear() === year &&
+      date.getUTCMonth() === month - 1 &&
+      date.getUTCDate() === day
     )
   }
 
   const handleDateSearch = (e) => {
     e.preventDefault()
     setSearchError('')
-    
+
     if (!searchDate) {
       setSearchError('Please enter a date')
       return
     }
-    
+
     if (!isValidDate(searchDate)) {
       setSearchError('Invalid date format. Use YYYY-MM-DD')
       return
     }
-    
+
     setIsSearchMode(false)
     setSelectedDate(searchDate)
   }
 
   const handleDayClick = (day) => {
+    searchAbortRef.current?.abort()
     setIsSearchMode(false)
     setGlobalSearch('')
     setGlobalSearchInput('')
+    setSearchTotal(0)
     setSelectedDate(day)
   }
 
   const formatDisplayDate = (dateStr) => {
-    const d = new Date(dateStr + 'T00:00:00')
-    return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })
+    const parsed = parseUtcDate(dateStr)
+    if (!parsed) return dateStr || '-'
+    return parsed.toLocaleDateString('en-GB', {
+      day: '2-digit',
+      month: 'short',
+      timeZone: 'UTC'
+    })
   }
 
   // Determine which data to display
@@ -159,7 +218,7 @@ function OrdersByDayPage() {
     <div className="orders-page">
       <div className="page-header">
         <h1>Orders by Day</h1>
-        
+
         <div className="header-controls">
           {/* Global Search */}
           <form className="global-search" onSubmit={handleGlobalSearch}>
@@ -180,7 +239,7 @@ function OrdersByDayPage() {
             )}
             <button type="submit" className="search-btn">Search</button>
           </form>
-          
+
           {/* Day Search */}
           <form className="day-search" onSubmit={handleDateSearch}>
             <input
@@ -197,14 +256,14 @@ function OrdersByDayPage() {
           </form>
         </div>
       </div>
-      
+
       {searchError && (
         <div className="search-error">
           <AlertCircle size={14} />
           <span>{searchError}</span>
         </div>
       )}
-      
+
       {isSearchMode && (
         <div className="search-mode-banner">
           <span>Showing results for: <strong>"{globalSearch}"</strong></span>
@@ -259,8 +318,8 @@ function OrdersByDayPage() {
           <div className="empty-state">
             <Calendar size={48} />
             <p>
-              {isSearchMode 
-                ? `No orders found for "${globalSearch}"` 
+              {isSearchMode
+                ? `No orders found for "${globalSearch}"`
                 : `No orders for ${selectedDate || 'selected date'}`
               }
             </p>
@@ -276,14 +335,14 @@ function OrdersByDayPage() {
                 </tr>
               </thead>
               <tbody>
-                {displayData.map((order) => (
-                  <tr key={order['الكود'] || Math.random()}>
-                    {Object.entries(order).map(([key, val], i) => (
-                      <td key={i}>
+                {displayData.map((order, idx) => (
+                  <tr key={order.id ?? order['الكود'] ?? order.code ?? `order-${idx}`}>
+                    {Object.entries(order).map(([key, val]) => (
+                      <td key={key}>
                         {key === 'الحالة' ? (
                           <span className={`badge badge-${getStatusColor(val)}`}>{val}</span>
                         ) : (
-                          val
+                          val ?? '-'
                         )}
                       </td>
                     ))}
@@ -293,10 +352,14 @@ function OrdersByDayPage() {
             </table>
           </div>
         )}
-        
+
         {!isDataLoading && displayData.length > 0 && (
           <div className="orders-count">
-            {displayData.length} orders {isSearchMode ? 'found' : ''}
+            {isSearchMode
+              ? (searchTotal > displayData.length
+                ? `Showing ${displayData.length} of ${searchTotal} orders`
+                : `${displayData.length} orders found`)
+              : `${displayData.length} orders`}
           </div>
         )}
       </div>

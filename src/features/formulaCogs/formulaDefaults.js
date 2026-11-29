@@ -1,4 +1,6 @@
 export const STORAGE_KEY = 'goldroad_formula_cogs_v2'
+export const DRAFT_STORAGE_KEY = 'goldroad_formula_cogs_v2_draft'
+export const DRAFT_META_KEY = 'goldroad_formula_cogs_v2_meta'
 
 // Density (specific gravity in g/ml at 20-25°C) bridges % w/w formulation
 // with materials purchased by volume (ml) and products sold by volume (ml).

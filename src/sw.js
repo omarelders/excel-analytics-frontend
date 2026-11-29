@@ -1,4 +1,4 @@
-import { cleanupOutdatedCaches, precacheAndRoute } from 'workbox-precaching';
+import { cleanupOutdatedCaches, matchPrecache, precacheAndRoute } from 'workbox-precaching';
 import { registerRoute } from 'workbox-routing';
 import { CacheFirst, NetworkFirst, StaleWhileRevalidate } from 'workbox-strategies';
 import { ExpirationPlugin } from 'workbox-expiration';
@@ -25,7 +25,7 @@ precacheAndRoute(self.__WB_MANIFEST);
 // Anything not listed here is never written to a cache by this worker.
 const CACHEABLE_API_PREFIXES = [
   '/statuses',
-  '/notifications',
+  '/notifications/vapid-key',
   '/health',
 ];
 
@@ -187,8 +187,46 @@ registerRoute(
   })
 );
 
-// Fallback for SPA navigation (handled by precache of index.html mostly, but good to be explicit if needed)
-// workbox-precaching handles the navigation fallback to index.html if configured in VitePWA injection.
+// SPA navigation fallback: network-first for same-origin page navigations,
+// falling back to precached /index.html when offline.
+const NON_SPA_NAVIGATION_PREFIXES = [
+  '/api',
+  '/shipments',
+  '/payments',
+  '/upload',
+  '/notifications',
+  '/statuses',
+  '/health',
+];
+
+const isNonSpaNavigationPath = (pathname) => {
+  const normalized = (pathname || '').toLowerCase();
+  return NON_SPA_NAVIGATION_PREFIXES.some(
+    (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`)
+  );
+};
+
+registerRoute(
+  ({ request, url, sameOrigin }) =>
+    sameOrigin &&
+    request.mode === 'navigate' &&
+    !isNonSpaNavigationPath(url.pathname),
+  async ({ request }) => {
+    try {
+      return await fetch(request);
+    } catch {
+      const cachedShell =
+        (await matchPrecache('/index.html')) || (await matchPrecache('index.html'));
+      if (cachedShell) {
+        return cachedShell;
+      }
+      return new Response('Offline', {
+        status: 503,
+        headers: { 'content-type': 'text/plain' },
+      });
+    }
+  }
+);
 
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') {
@@ -221,17 +259,60 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = event.notification?.data?.url || '/';
+  const rawTarget = event.notification?.data?.url || '/';
+  let resolvedUrl;
+  try {
+    const candidate = new URL(rawTarget, self.location.origin);
+    resolvedUrl =
+      candidate.origin === self.location.origin
+        ? candidate
+        : new URL('/', self.location.origin);
+  } catch {
+    resolvedUrl = new URL('/', self.location.origin);
+  }
 
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
-      for (const client of clientList) {
-        if (client.url === targetUrl && 'focus' in client) {
-          return client.focus();
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clientList) => {
+      const sameOriginClients = clientList.filter((client) => {
+        try {
+          return new URL(client.url).origin === self.location.origin;
+        } catch {
+          return false;
+        }
+      });
+
+      const exactMatch = sameOriginClients.find((client) => {
+        try {
+          const clientUrl = new URL(client.url);
+          return (
+            clientUrl.origin === resolvedUrl.origin &&
+            clientUrl.pathname === resolvedUrl.pathname
+          );
+        } catch {
+          return false;
+        }
+      });
+
+      if (exactMatch && 'focus' in exactMatch) {
+        return exactMatch.focus();
+      }
+
+      if (sameOriginClients.length > 0) {
+        const existing = sameOriginClients[0];
+        if ('navigate' in existing) {
+          try {
+            await existing.navigate(resolvedUrl.href);
+          } catch {
+            // Focus existing client even if navigate is unsupported/rejected
+          }
+        }
+        if ('focus' in existing) {
+          return existing.focus();
         }
       }
+
       if (self.clients.openWindow) {
-        return self.clients.openWindow(targetUrl);
+        return self.clients.openWindow(resolvedUrl.href);
       }
       return undefined;
     })

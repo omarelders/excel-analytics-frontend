@@ -37,7 +37,10 @@ function pickDraftVersion(versions, productId) {
   )
 }
 
-export function toDbRows(state, { previousRows = null, now = new Date().toISOString() } = {}) {
+export function toDbRows(
+  state,
+  { previousRows = null, now = new Date().toISOString(), latestPricesOnly = false } = {},
+) {
   const prevPricesByMat = new Map()
   for (const row of previousRows?.material_prices || []) {
     const list = prevPricesByMat.get(row.material_id) || []
@@ -53,7 +56,7 @@ export function toDbRows(state, { previousRows = null, now = new Date().toISOStr
       id: mat.id,
       name: String(mat.name ?? ''),
       unit: mat.unit === 'ml' ? 'ml' : 'g',
-      density: toPositiveDensity(mat.density, 1.0),
+      density: Math.max(0.0001, toPositiveDensity(mat.density, 1.0)),
       supplier: mat.supplier ?? null,
       is_active: mat.isActive ?? true,
     })
@@ -63,16 +66,28 @@ export function toDbRows(state, { previousRows = null, now = new Date().toISOStr
     const packQty = toNonNegNum(mat.packQty)
     const packPrice = toNonNegNum(mat.packPrice)
 
-    for (const prev of priorRows) {
-      material_prices.push(prev)
-    }
-
     const priceChanged =
       !latest || Number(latest.pack_qty) !== packQty || Number(latest.pack_price) !== packPrice
 
+    if (!latestPricesOnly) {
+      for (const prev of priorRows) {
+        material_prices.push(prev)
+      }
+    }
+
     if (priceChanged) {
       const existingIds = new Set(priorRows.map((p) => p.id))
-      let seq = priorRows.length + 1
+      let maxSeq = priorRows.length
+      for (const p of priorRows) {
+        const match = typeof p.id === 'string' && p.id.match(/:p(\d+)$/)
+        if (match) {
+          const parsed = Number(match[1])
+          if (Number.isFinite(parsed) && parsed > maxSeq) {
+            maxSeq = parsed
+          }
+        }
+      }
+      let seq = maxSeq + 1
       let priceId = `${mat.id}:p${seq}`
       while (existingIds.has(priceId)) {
         seq += 1
@@ -86,6 +101,8 @@ export function toDbRows(state, { previousRows = null, now = new Date().toISOStr
         effective_from: nextPriceTimestamp(latest, now),
         note: null,
       })
+    } else if (latestPricesOnly && latest) {
+      material_prices.push(latest)
     }
   }
 
@@ -148,7 +165,7 @@ export function toDbRows(state, { previousRows = null, now = new Date().toISOStr
         formula_version_id: version.id,
         material_id: row.materialId,
         phase: row.phase || 'Active',
-        pct: toNonNegNum(row.pct),
+        pct: Math.min(100, toNonNegNum(row.pct)),
         is_trace: Boolean(row.isTrace),
         note: row.note ?? null,
         sort_order: index,

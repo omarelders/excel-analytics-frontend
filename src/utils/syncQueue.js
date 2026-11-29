@@ -17,6 +17,7 @@
  * and another user's session.
  */
 import api from '../api';
+import { extractApiErrorMessage } from './errorFormat';
 import { isQueuedUnderCurrentSession } from './sessionIdentity';
 import {
   MAX_SYNC_ATTEMPTS,
@@ -29,6 +30,31 @@ import {
   removeSyncQueueItem,
   updateSyncQueueItem,
 } from './offlineStorage';
+
+const NON_RETRYABLE_STATUSES = new Set([400, 403, 404, 422]);
+const SYNC_LOCK_NAME = 'gold-road-sync-queue';
+const SKIPPED_LOCKED = {
+  sent: 0,
+  deferred: 0,
+  dropped: 0,
+  failures: [],
+  skipped: 'locked',
+  nextRetryDelayMs: null,
+};
+
+const normalizeResourceKey = (url) => {
+  const raw = String(url || '').split('?')[0].replace(/\/+$/, '').toLowerCase();
+  return raw || '/';
+};
+
+const sharesResourcePrefix = (blockedKeys, key) => {
+  for (const blocked of blockedKeys) {
+    if (key === blocked || key.startsWith(`${blocked}/`) || blocked.startsWith(`${key}/`)) {
+      return true;
+    }
+  }
+  return false;
+};
 
 const isOnline = () => Boolean(navigator.onLine);
 
@@ -73,18 +99,8 @@ export const retryDecision = (entry, now = Date.now()) => {
   return 'ready';
 };
 
-const describeRequestError = (error) => {
-  if (typeof error === 'string') {
-    return error;
-  }
-  if (typeof error?.detail === 'string' && error.detail) {
-    return error.detail;
-  }
-  if (typeof error?.message === 'string' && error.message) {
-    return error.message;
-  }
-  return 'the server could not be reached';
-};
+const describeRequestError = (error) =>
+  extractApiErrorMessage(error, 'the server could not be reached');
 
 /** The request an entry replays as, with its FormData body rebuilt from what was stored. */
 const sendQueuedRequest = (entry) =>
@@ -114,18 +130,31 @@ export const flushSyncQueue = (options = {}) => exclusively(() => flushOnce(opti
 
 async function flushOnce({ online = isOnline, now = Date.now, send = sendQueuedRequest } = {}) {
   if (!online()) {
-    return { sent: 0, deferred: 0, dropped: 0, failures: [], skipped: 'offline' };
+    return { sent: 0, deferred: 0, dropped: 0, failures: [], skipped: 'offline', nextRetryDelayMs: null };
   }
 
-  publish({ isSyncing: true });
-
-  const queue = await getSyncQueue();
   const sent = [];
   const failures = [];
   const dropped = [];
+  const blockedResources = new Set();
   let deferred = 0;
+  let minRemainingDelayMs = Infinity;
+
+  const recordNextDelay = (entryForDelay, currentNow) => {
+    const delay = syncRetryDelay(entryForDelay.attempts ?? 1);
+    const elapsed = Number.isFinite(entryForDelay.lastAttemptAt)
+      ? Math.max(0, currentNow - entryForDelay.lastAttemptAt)
+      : 0;
+    const remaining = Math.max(100, delay - elapsed);
+    if (remaining < minRemainingDelayMs) {
+      minRemainingDelayMs = remaining;
+    }
+  };
 
   try {
+    publish({ isSyncing: true });
+    const queue = await getSyncQueue();
+
     for (const entry of queue) {
       // Before anything else: an entry stamped with another session's identity is
       // not this session's to send. The replay would carry the current cookie, so
@@ -139,22 +168,34 @@ async function flushOnce({ online = isOnline, now = Date.now, send = sendQueuedR
         continue;
       }
 
-      const decision = retryDecision(entry, now());
+      const currentNow = now();
+      const resourceKey = normalizeResourceKey(entry.url);
+      const decision = retryDecision(entry, currentNow);
 
       if (decision === 'exhausted') {
+        const exhaustedEntry = { ...entry, failed: true };
         if (entry.failed !== true) {
-          await updateSyncQueueItem({ ...entry, failed: true });
+          await updateSyncQueueItem(exhaustedEntry);
         }
-        failures.push({ ...entry, failed: true });
+        failures.push(exhaustedEntry);
         continue;
       }
 
       if (decision === 'waiting') {
         deferred += 1;
+        blockedResources.add(resourceKey);
+        recordNextDelay(entry, currentNow);
         continue;
       }
 
-      const attempt = { ...entry, attempts: (entry.attempts ?? 0) + 1, lastAttemptAt: now() };
+      // Preserve FIFO order for mutations targeting the same resource prefix so a
+      // newer write cannot leapfrog an earlier retry that would overwrite it later.
+      if (sharesResourcePrefix(blockedResources, resourceKey)) {
+        deferred += 1;
+        continue;
+      }
+
+      const attempt = { ...entry, attempts: (entry.attempts ?? 0) + 1, lastAttemptAt: currentNow };
       await updateSyncQueueItem(attempt);
 
       try {
@@ -162,13 +203,37 @@ async function flushOnce({ online = isOnline, now = Date.now, send = sendQueuedR
         sent.push(entry.id);
         await removeSyncQueueItem(entry.id);
       } catch (error) {
-        await updateSyncQueueItem({
+        const status = error?.status ?? error?.response?.status;
+        const lastError = describeRequestError(error);
+
+        // On mid-flush 401, stop immediately without letting subsequent loop
+        // iterations delete remaining queued items after user_data is cleared.
+        if (status === 401) {
+          await updateSyncQueueItem({
+            ...entry,
+            lastAttemptAt: currentNow,
+            lastError,
+            failed: false,
+          });
+          break;
+        }
+
+        const isTerminal =
+          NON_RETRYABLE_STATUSES.has(status) || attempt.attempts >= MAX_SYNC_ATTEMPTS;
+        const updated = {
           ...attempt,
-          lastError: describeRequestError(error),
-          // Spent the moment its last attempt fails, so the user is told in the same
-          // flush rather than in whatever happens to run next.
-          failed: attempt.attempts >= MAX_SYNC_ATTEMPTS,
-        });
+          lastError,
+          failed: isTerminal,
+        };
+        await updateSyncQueueItem(updated);
+
+        if (isTerminal) {
+          failures.push(updated);
+        } else {
+          deferred += 1;
+          blockedResources.add(resourceKey);
+          recordNextDelay(updated, currentNow);
+        }
       }
     }
   } finally {
@@ -176,27 +241,40 @@ async function flushOnce({ online = isOnline, now = Date.now, send = sendQueuedR
   }
 
   await refreshSyncState();
-  return { sent: sent.length, deferred, dropped: dropped.length, failures, skipped: null };
-};
+  return {
+    sent: sent.length,
+    deferred,
+    dropped: dropped.length,
+    failures,
+    skipped: null,
+    nextRetryDelayMs: Number.isFinite(minRemainingDelayMs) ? minRemainingDelayMs : null,
+  };
+}
 
 /**
- * One pass at a time.
- *
- * `isSyncing` is published but the queue is reached from two places that can both
- * fire: the reconnect handler, and the indicator's Sync button. Two passes read the
- * same queue, so without this guard both send the same entry, each `removeSyncQueueItem`
- * lands on a row the other pass is holding, and a financial or shipment mutation goes
- * out twice. The first caller's promise is handed to anybody who arrives while it is
- * still running, so a second caller observes the same pass instead of starting its own.
+ * One pass at a time, both within this tab and across browser tabs (via Web Locks
+ * when supported).
  */
 let passInFlight = null;
+
+const runWithCrossTabLock = async (start) => {
+  if (typeof navigator !== 'undefined' && typeof navigator.locks?.request === 'function') {
+    return navigator.locks.request(SYNC_LOCK_NAME, { ifAvailable: true }, async (lock) => {
+      if (!lock) {
+        return SKIPPED_LOCKED;
+      }
+      return start();
+    });
+  }
+  return start();
+};
 
 const exclusively = async (start) => {
   if (passInFlight) {
     return passInFlight;
   }
 
-  const pass = (async () => start())();
+  const pass = runWithCrossTabLock(start);
   passInFlight = pass;
 
   try {
@@ -254,6 +332,7 @@ export const refreshSyncState = async () => {
  */
 export const attachSyncEngine = ({ flush = flushSyncQueue, refresh = refreshSyncState, intervalMs = 5000 } = {}) => {
   const swallow = (promise) => promise.catch((error) => console.error('Offline sync error:', error));
+  let disposed = false;
   let retryTimer = null;
 
   const clearRetryTimer = () => {
@@ -265,59 +344,98 @@ export const attachSyncEngine = ({ flush = flushSyncQueue, refresh = refreshSync
 
   const scheduleDeferredFlush = (result) => {
     clearRetryTimer();
-    if (result && result.deferred > 0 && isOnline()) {
-      retryTimer = setTimeout(() => {
-        retryTimer = null;
-        if (isOnline()) {
-          swallow(runFlush());
-        }
-      }, RETRY_BACKOFF_BASE_MS);
+    if (disposed || !result || result.deferred <= 0 || !isOnline()) {
+      return;
     }
+    const delay =
+      Number.isFinite(result.nextRetryDelayMs) && result.nextRetryDelayMs > 0
+        ? result.nextRetryDelayMs
+        : RETRY_BACKOFF_BASE_MS;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!disposed && isOnline()) {
+        swallow(runFlush());
+      }
+    }, delay);
   };
 
   const runFlush = async () => {
+    if (disposed) return null;
     const result = await flush();
-    scheduleDeferredFlush(result);
+    if (!disposed) {
+      scheduleDeferredFlush(result);
+    }
     return result;
   };
 
   const refreshAndFlushReady = async () => {
+    if (disposed) return syncState;
     const state = await refresh();
-    if (!isOnline() || passInFlight) {
+    if (disposed || !isOnline() || passInFlight) {
       return state;
     }
     const queue = await getSyncQueue();
+    if (disposed) {
+      return state;
+    }
     const hasReady = queue.some(
       (entry) => isQueuedUnderCurrentSession(entry) && retryDecision(entry, Date.now()) === 'ready'
     );
-    if (hasReady) {
+    if (hasReady && !disposed) {
       await runFlush();
     }
     return state;
   };
 
   const handleOnline = async () => {
+    if (disposed) return;
     publish({ online: true });
     // The reason the "will sync when you are back online" message can be made true.
     await swallow(runFlush());
   };
   const handleOffline = () => {
     clearRetryTimer();
-    publish({ online: false });
+    if (!disposed) {
+      publish({ online: false });
+    }
   };
-  const handleQueueUpdated = () => swallow(refreshAndFlushReady());
+  const handleQueueUpdated = () => {
+    if (!disposed) {
+      swallow(refreshAndFlushReady());
+    }
+  };
+
+  const handleVisibilityChange = () => {
+    if (!disposed && typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      swallow(refreshAndFlushReady());
+    }
+  };
 
   window.addEventListener('online', handleOnline);
   window.addEventListener('offline', handleOffline);
   window.addEventListener('sync-queue-updated', handleQueueUpdated);
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
 
   swallow(refreshAndFlushReady());
-  const interval = setInterval(() => swallow(refreshAndFlushReady()), intervalMs);
+  const interval = setInterval(() => {
+    if (
+      !disposed &&
+      (typeof document === 'undefined' || document.visibilityState !== 'hidden')
+    ) {
+      swallow(refreshAndFlushReady());
+    }
+  }, intervalMs);
 
   return () => {
+    disposed = true;
     window.removeEventListener('online', handleOnline);
     window.removeEventListener('offline', handleOffline);
     window.removeEventListener('sync-queue-updated', handleQueueUpdated);
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    }
     clearInterval(interval);
     clearRetryTimer();
   };

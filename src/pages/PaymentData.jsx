@@ -1,11 +1,11 @@
-import { useState, useEffect, useMemo, useCallback } from 'react'
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import api from '../api'
-import { 
-  ArrowLeft, 
-  Search, 
-  Loader2, 
-  AlertCircle, 
+import {
+  ArrowLeft,
+  Search,
+  Loader2,
+  AlertCircle,
   X,
   ChevronLeft,
   ChevronRight,
@@ -20,89 +20,147 @@ import {
   TrendingUp
 } from 'lucide-react'
 import { getStatusColor } from '../constants/statuses'
+import { formatApiError, isAbortError, parseUtcDate } from '../utils/pageHelpers'
 import './PaymentData.css'
 
 const PAGE_SIZE = 20
 
+const EMPTY_TOTALS = {
+  delivery_value: 0,
+  due_fees: 0,
+  net_package_price: 0,
+  amount_due: 0,
+  net_due: 0
+}
+
+const HIDDEN_COLUMNS = [
+  'العميل',
+  'سبب الإرجاع',
+  'نوع الطلب',
+  'تاريخ التسليم/الإلغاء',
+  'قيمة المرتجع',
+  'عدد المحاولات',
+  'تاريخ التوصيل',
+  'تم الإلغاء',
+  'تاريخ أخر حركة',
+  'سداد مستحقات العملاء',
+  'ملاحظات',
+  'نوع المرتجع للراسل',
+  'مندوب الشحن',
+  'تم التحصيل',
+  'تم السداد للعميل',
+  'الرمز البريدي للراسل',
+  'الرقم المرجعي',
+  'الرمز البريدي للمستلم',
+  'هاتف المستلم',
+  'الفرع',
+  'فرع المنشأ',
+  'الخدمة',
+  'اسم الراسل'
+]
+
 function PaymentDataPage() {
   const { fileId } = useParams()
   const navigate = useNavigate()
-  
+  const abortRef = useRef(null)
+  const fetchSeqRef = useRef(0)
+
+  // Track fileId transitions to synchronously reset pagination, search, and filters
+  const [prevFileId, setPrevFileId] = useState(fileId)
+
   // Data state
   const [filename, setFilename] = useState('')
   const [records, setRecords] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
-  
+
   // Pagination state
   const [currentPage, setCurrentPage] = useState(0)
   const [totalCount, setTotalCount] = useState(0)
-  
+
   // Search state
   const [searchInput, setSearchInput] = useState('')
   const [searchTerm, setSearchTerm] = useState('')
-  
+
   // Filter states
   const [priceTypeFilter, setPriceTypeFilter] = useState('')
   const [amountMin, setAmountMin] = useState('')
   const [amountMax, setAmountMax] = useState('')
   const [showFilters, setShowFilters] = useState(false)
   const [priceTypes, setPriceTypes] = useState([])
-  
+
   // Stats state
-  const [totals, setTotals] = useState({
-    delivery_value: 0,
-    due_fees: 0,
-    net_package_price: 0,
-    amount_due: 0,
-    net_due: 0
-  })
+  const [totals, setTotals] = useState(EMPTY_TOTALS)
+
+  if (fileId !== prevFileId) {
+    setPrevFileId(fileId)
+    setCurrentPage(0)
+    setSearchInput('')
+    setSearchTerm('')
+    setPriceTypeFilter('')
+    setAmountMin('')
+    setAmountMax('')
+    setShowFilters(false)
+    setPriceTypes([])
+    setFilename('')
+    setRecords([])
+    setTotalCount(0)
+    setTotals(EMPTY_TOTALS)
+    setError(null)
+  }
 
   const fetchData = useCallback(async (page = 0, search = '') => {
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    const seq = ++fetchSeqRef.current
+
     setLoading(true)
     setError(null)
     try {
-      const params = { 
-        limit: PAGE_SIZE, 
-        offset: page * PAGE_SIZE 
+      const params = {
+        limit: PAGE_SIZE,
+        offset: page * PAGE_SIZE
       }
       if (search) params.search = search
-      
-      const response = await api.get(`/payments/files/${fileId}/data`, { params })
+
+      const response = await api.get(`/payments/files/${fileId}/data`, {
+        params,
+        signal: controller.signal
+      })
+      if (seq !== fetchSeqRef.current) return
+
       const rows = response.data.data || []
-      setFilename(response.data.filename)
+      setFilename(response.data.filename || '')
       setRecords(rows)
       setTotalCount(response.data.total || 0)
-      setTotals(response.data.totals || {
-        delivery_value: 0,
-        due_fees: 0,
-        net_package_price: 0,
-        amount_due: 0,
-        net_due: 0
-      })
-      
+      setTotals(response.data.totals || EMPTY_TOTALS)
+
       // Extract unique price types for filter
       const types = [...new Set(rows.map(r => r['نوع السعر']).filter(Boolean))]
-      setPriceTypes(prev => {
-        const combined = [...new Set([...prev, ...types])]
-        return combined
-      })
+      setPriceTypes(prev => [...new Set([...prev, ...types])])
     } catch (err) {
+      if (isAbortError(err) || seq !== fetchSeqRef.current) return
       console.error('Failed to fetch payment data:', err)
-      setError(err.response?.data?.detail || 'Failed to load data')
+      setError(formatApiError(err, 'Failed to load data'))
       setRecords([])
     } finally {
-      setLoading(false)
+      if (seq === fetchSeqRef.current) {
+        setLoading(false)
+      }
     }
   }, [fileId])
 
   useEffect(() => {
     fetchData(currentPage, searchTerm)
+    return () => {
+      abortRef.current?.abort()
+    }
   }, [fetchData, currentPage, searchTerm])
 
   const handleSearch = (e) => {
     e.preventDefault()
-    setSearchTerm(searchInput)
+    setSearchTerm(searchInput.trim())
     setCurrentPage(0)
   }
 
@@ -121,11 +179,9 @@ function PaymentDataPage() {
   // Apply client-side filters
   const filteredRecords = useMemo(() => {
     return records.filter(r => {
-      // Price type filter
       if (priceTypeFilter && r['نوع السعر'] !== priceTypeFilter) {
         return false
       }
-      // Amount range filter (using قيمة الطرد)
       const amount = r['قيمة الطرد'] || 0
       if (amountMin && amount < parseFloat(amountMin)) {
         return false
@@ -137,7 +193,7 @@ function PaymentDataPage() {
     })
   }, [records, priceTypeFilter, amountMin, amountMax])
 
-  const hasActiveFilters = priceTypeFilter || amountMin || amountMax
+  const hasActiveFilters = Boolean(priceTypeFilter || amountMin || amountMax)
 
   const formatCurrency = (value) => {
     if (value === null || value === undefined) return '0.00'
@@ -147,37 +203,26 @@ function PaymentDataPage() {
     })
   }
 
-  // Columns to hide from display
-  const hiddenColumns = [
-    'العميل',
-    'سبب الإرجاع',
-    'نوع الطلب',
-    'تاريخ التسليم/الإلغاء',
-    'قيمة المرتجع',
-    'عدد المحاولات',
-    'تاريخ التوصيل',
-    'تم الإلغاء',
-    'تاريخ أخر حركة',
-    'سداد مستحقات العملاء',
-    'ملاحظات',
-    'نوع المرتجع للراسل',
-    'مندوب الشحن',
-    'تم التحصيل',
-    'تم السداد للعميل',
-    'الرمز البريدي للراسل',
-    'الرقم المرجعي',
-    'الرمز البريدي للمستلم',
-    'هاتف المستلم',
-    'الفرع',
-    'فرع المنشأ',
-    'الخدمة',
-    'اسم الراسل'
-  ]
-
-  const getColumns = () => {
-    if (records.length === 0) return []
-    return Object.keys(records[0]).filter(col => !hiddenColumns.includes(col))
+  const formatCellValue = (col, value) => {
+    if (value === null || value === undefined || value === '') return '-'
+    if ((col === 'التاريخ' || col.includes('تاريخ')) && typeof value === 'string') {
+      const parsed = parseUtcDate(value)
+      if (parsed) {
+        return parsed.toLocaleDateString('en-GB', {
+          year: 'numeric',
+          month: 'short',
+          day: 'numeric',
+          timeZone: 'UTC'
+        })
+      }
+    }
+    return value
   }
+
+  const columns = useMemo(() => {
+    if (records.length === 0) return []
+    return Object.keys(records[0]).filter(col => !HIDDEN_COLUMNS.includes(col))
+  }, [records])
 
   const totalPages = Math.ceil(totalCount / PAGE_SIZE)
 
@@ -203,7 +248,7 @@ function PaymentDataPage() {
             <span className="stat-value">{formatCurrency(totals.delivery_value)}</span>
           </div>
         </div>
-        
+
         <div className="stat-card fees">
           <div className="stat-icon">
             <CreditCard size={24} />
@@ -213,7 +258,7 @@ function PaymentDataPage() {
             <span className="stat-value">{formatCurrency(totals.due_fees)}</span>
           </div>
         </div>
-        
+
         <div className="stat-card net">
           <div className="stat-icon">
             <DollarSign size={24} />
@@ -223,7 +268,7 @@ function PaymentDataPage() {
             <span className="stat-value">{formatCurrency(totals.net_package_price)}</span>
           </div>
         </div>
-        
+
         <div className="stat-card amount-due">
           <div className="stat-icon">
             <Calculator size={24} />
@@ -233,7 +278,7 @@ function PaymentDataPage() {
             <span className="stat-value">{formatCurrency(totals.amount_due)}</span>
           </div>
         </div>
-        
+
         <div className="stat-card net-due">
           <div className="stat-icon">
             <TrendingUp size={24} />
@@ -262,8 +307,8 @@ function PaymentDataPage() {
           )}
           <button type="submit" className="btn btn-primary btn-sm">Search</button>
         </form>
-        
-        <button 
+
+        <button
           className={`filter-toggle ${showFilters ? 'active' : ''}`}
           onClick={() => setShowFilters(!showFilters)}
         >
@@ -272,8 +317,8 @@ function PaymentDataPage() {
           {hasActiveFilters && <span className="filter-badge">•</span>}
         </button>
 
-        <button 
-          className="refresh-btn" 
+        <button
+          className="refresh-btn"
           onClick={() => fetchData(currentPage, searchTerm)}
           disabled={loading}
         >
@@ -286,8 +331,8 @@ function PaymentDataPage() {
         <div className="filter-panel">
           <div className="filter-group">
             <label>نوع السعر (Price Type)</label>
-            <select 
-              value={priceTypeFilter} 
+            <select
+              value={priceTypeFilter}
               onChange={(e) => setPriceTypeFilter(e.target.value)}
             >
               <option value="">All</option>
@@ -324,10 +369,16 @@ function PaymentDataPage() {
           )}
         </div>
       )}
-        
+
       {searchTerm && (
         <div className="search-info">
           Showing results for: <strong>"{searchTerm}"</strong>
+        </div>
+      )}
+
+      {hasActiveFilters && (
+        <div className="search-info" style={{ fontSize: '0.85rem', opacity: 0.85 }}>
+          Summary totals reflect the full server file; local filters apply to the current page ({filteredRecords.length} of {records.length} rows shown).
         </div>
       )}
 
@@ -353,29 +404,29 @@ function PaymentDataPage() {
             {filteredRecords.length === 0 ? (
               <div className="empty-state">
                 <Package size={48} />
-                <p>{hasActiveFilters ? 'No records match your filters' : (searchTerm ? `No records match "${searchTerm}"` : 'No records in this file')}</p>
+                <p>{hasActiveFilters ? 'No records match your filters on this page' : (searchTerm ? `No records match "${searchTerm}"` : 'No records in this file')}</p>
               </div>
             ) : (
               <div className="table-wrapper">
                 <table className="modern-table">
                   <thead>
                     <tr>
-                      {getColumns().map((col) => (
+                      {columns.map((col) => (
                         <th key={col}>{col}</th>
                       ))}
                     </tr>
                   </thead>
                   <tbody>
                     {filteredRecords.map((record, idx) => (
-                      <tr key={idx}>
-                        {getColumns().map((col) => (
+                      <tr key={record.id ?? record['الكود'] ?? record.code ?? `${currentPage}-${idx}`}>
+                        {columns.map((col) => (
                           <td key={col}>
                             {col === 'الحالة' && record[col] ? (
                               <span className={`badge badge-${getStatusColor(record[col])}`}>
                                 {record[col]}
                               </span>
                             ) : (
-                              record[col] ?? '-'
+                              formatCellValue(col, record[col])
                             )}
                           </td>
                         ))}
@@ -390,28 +441,28 @@ function PaymentDataPage() {
             {totalPages > 0 && (
               <div className="table-footer">
                 <div className="table-pagination">
-                  <button 
+                  <button
                     className="pagination-btn"
                     onClick={() => setCurrentPage(0)}
                     disabled={currentPage === 0}
                   >
                     <ChevronFirst size={18} />
                   </button>
-                  <button 
+                  <button
                     className="pagination-btn"
                     onClick={() => setCurrentPage(p => Math.max(0, p - 1))}
                     disabled={currentPage === 0}
                   >
                     <ChevronLeft size={18} />
                   </button>
-                  <button 
+                  <button
                     className="pagination-btn"
                     onClick={() => setCurrentPage(p => Math.min(totalPages - 1, p + 1))}
                     disabled={currentPage >= totalPages - 1}
                   >
                     <ChevronRight size={18} />
                   </button>
-                  <button 
+                  <button
                     className="pagination-btn"
                     onClick={() => setCurrentPage(totalPages - 1)}
                     disabled={currentPage >= totalPages - 1}
@@ -421,7 +472,7 @@ function PaymentDataPage() {
                 </div>
                 <span className="table-info">
                   {totalCount === 0 ? 0 : currentPage * PAGE_SIZE + 1}-{Math.min((currentPage + 1) * PAGE_SIZE, totalCount)} من {totalCount}
-                  {hasActiveFilters && ` (${filteredRecords.length} shown after filters)`}
+                  {hasActiveFilters && ` (${filteredRecords.length} shown on this page after filters)`}
                 </span>
               </div>
             )}

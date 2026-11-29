@@ -1,15 +1,32 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { GripVertical } from 'lucide-react';
 import './ExportModal.css';
+
+const POSITIVE_INT_RE = /^[1-9]\d*$/;
+
+const parseExportLimit = (rawValue) => {
+  const trimmed = String(rawValue ?? '').trim();
+  if (trimmed === '') return { valid: true, value: null, error: '' };
+  if (!POSITIVE_INT_RE.test(trimmed)) {
+    return { valid: false, value: null, error: 'الرجاء إدخال عدد صحيح أكبر من 0' };
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    return { valid: false, value: null, error: 'الرجاء إدخال عدد صحيح أكبر من 0' };
+  }
+  return { valid: true, value: parsed, error: '' };
+};
 
 export default function ExportModal({ isOpen, onClose, onExport, columns }) {
   const [selectedColumns, setSelectedColumns] = useState(() => new Set((columns || []).map(col => col.key)));
   const [selectAll, setSelectAll] = useState(true);
   const [exportLimit, setExportLimit] = useState('');
-  
+  const [limitError, setLimitError] = useState('');
+
   // Custom ordering state
   const [localColumns, setLocalColumns] = useState(() => [...(columns || [])]);
   const [draggedIdx, setDraggedIdx] = useState(null);
+  const draggedIdxRef = useRef(null);
   const [prevIsOpen, setPrevIsOpen] = useState(isOpen);
 
   // Initialize all columns as selected when modal opens
@@ -19,12 +36,19 @@ export default function ExportModal({ isOpen, onClose, onExport, columns }) {
       setSelectedColumns(new Set(columns.map(col => col.key)));
       setSelectAll(true);
       setExportLimit('');
+      setLimitError('');
       setLocalColumns([...columns]);
+      setDraggedIdx(null);
     }
   }
 
+  useEffect(() => {
+    draggedIdxRef.current = null;
+  }, [isOpen]);
+
   // Handle Drag & Drop
   const onDragStart = (e, index) => {
+    draggedIdxRef.current = index;
     setDraggedIdx(index);
     // Required for Firefox
     if (e.dataTransfer) {
@@ -36,18 +60,24 @@ export default function ExportModal({ isOpen, onClose, onExport, columns }) {
 
   const onDragOver = (e, index) => {
     e.preventDefault(); // Necessary to allow dropping
-    if (draggedIdx === null || draggedIdx === index) return;
+    const fromIndex = draggedIdxRef.current;
+    if (fromIndex === null || fromIndex === index) return;
 
-    const newCols = [...localColumns];
-    const draggedItem = newCols[draggedIdx];
-    newCols.splice(draggedIdx, 1);
-    newCols.splice(index, 0, draggedItem);
-    
-    setLocalColumns(newCols);
+    draggedIdxRef.current = index;
+    setLocalColumns((prev) => {
+      if (fromIndex < 0 || fromIndex >= prev.length || index < 0 || index >= prev.length) {
+        return prev;
+      }
+      const next = [...prev];
+      const [draggedItem] = next.splice(fromIndex, 1);
+      next.splice(index, 0, draggedItem);
+      return next;
+    });
     setDraggedIdx(index);
   };
 
   const onDragEnd = () => {
+    draggedIdxRef.current = null;
     setDraggedIdx(null);
   };
 
@@ -75,10 +105,21 @@ export default function ExportModal({ isOpen, onClose, onExport, columns }) {
     }
   };
 
+  const handleLimitChange = (e) => {
+    const nextVal = e.target.value;
+    setExportLimit(nextVal);
+    const validation = parseExportLimit(nextVal);
+    setLimitError(validation.error);
+  };
+
   const handleExport = () => {
-    const limitNum = exportLimit ? parseInt(exportLimit, 10) : null;
+    const validation = parseExportLimit(exportLimit);
+    if (!validation.valid) {
+      setLimitError(validation.error);
+      return;
+    }
     const orderedSelected = localColumns.filter(col => selectedColumns.has(col.key)).map(col => col.key);
-    onExport(orderedSelected, limitNum);
+    onExport(orderedSelected, validation.value);
   };
 
   if (!isOpen) return null;
@@ -98,9 +139,16 @@ export default function ExportModal({ isOpen, onClose, onExport, columns }) {
                 type="number" 
                 placeholder="الكل" 
                 min="1"
+                step="1"
                 value={exportLimit}
-                onChange={(e) => setExportLimit(e.target.value)}
+                onChange={handleLimitChange}
+                aria-invalid={Boolean(limitError)}
               />
+              {limitError && (
+                <span className="export-limit-error" style={{ color: 'hsl(var(--destructive))', fontSize: '0.75rem', marginTop: '0.25rem', display: 'block' }}>
+                  {limitError}
+                </span>
+              )}
             </div>
             
             <div className="export-checkbox-container">
@@ -144,7 +192,11 @@ export default function ExportModal({ isOpen, onClose, onExport, columns }) {
         </div>
 
         <div className="export-modal-footer">
-          <button className="export-save-btn" onClick={handleExport} disabled={selectedColumns.size === 0}>
+          <button
+            className="export-save-btn"
+            onClick={handleExport}
+            disabled={selectedColumns.size === 0 || Boolean(limitError)}
+          >
             حفظ
           </button>
           <button className="export-cancel-btn" onClick={onClose}>

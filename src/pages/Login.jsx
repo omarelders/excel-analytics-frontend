@@ -1,23 +1,28 @@
 import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Navigate, useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { LogIn, User, Lock, AlertCircle, Eye, EyeOff, Loader2 } from 'lucide-react'
+import { formatApiError } from '../utils/pageHelpers'
 import './Login.css'
 
 export default function Login() {
   const navigate = useNavigate()
-  const { login } = useAuth()
-  
+  const { login, user, loading: authLoading } = useAuth()
+
   const [formData, setFormData] = useState({
     username: '',
     password: '',
     rememberMe: false
   })
-  
+
   const [showPassword, setShowPassword] = useState(false)
-  
+
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+
+  if (!authLoading && user) {
+    return <Navigate to="/" replace />
+  }
 
   const handleSubmit = async (e) => {
     e.preventDefault()
@@ -26,9 +31,9 @@ export default function Login() {
 
     try {
       await login(formData.username, formData.password, formData.rememberMe)
-      navigate('/')
+      navigate('/', { replace: true })
     } catch (err) {
-      setError(err.message || 'Invalid username or password')
+      setError(formatApiError(err, 'Invalid username or password'))
     } finally {
       setLoading(false)
     }

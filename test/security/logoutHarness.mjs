@@ -58,6 +58,7 @@ const MIRROR = path.join(ROOT, 'node_modules', '.cache', 'logout-purge-mirror');
 
 /** The modules on the logout path, in dependency order. */
 const MODULES = [
+  'src/utils/errorFormat.js',
   'src/utils/cachePurge.js',
   'src/utils/sessionIdentity.js',
   'src/utils/offlineStorage.js',

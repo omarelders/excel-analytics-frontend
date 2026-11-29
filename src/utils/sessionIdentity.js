@@ -80,5 +80,16 @@ export const currentSessionIdentity = () => identityOfUser(readUserData());
  * they never had. They are still discarded at the next login, because a login
  * establishes a session that is provably not the one they were queued under.
  */
-export const isQueuedUnderCurrentSession = (entry) =>
-  (entry?.sessionIdentity ?? null) === currentSessionIdentity();
+export const isQueuedUnderCurrentSession = (entry) => {
+  const stamp =
+    typeof entry?.sessionIdentity === 'string' && entry.sessionIdentity.trim()
+      ? entry.sessionIdentity.trim()
+      : null;
+  const current = currentSessionIdentity();
+
+  if (stamp !== null) {
+    return current !== null && stamp === current;
+  }
+
+  return current === null;
+};

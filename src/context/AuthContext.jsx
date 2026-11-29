@@ -1,21 +1,122 @@
-import { createContext, useState, useContext, useEffect, useCallback } from 'react'
+import { createContext, useState, useContext, useEffect, useCallback, useRef } from 'react'
 import { API_BASE_URL } from '../config/apiBaseUrl'
-import { clearOfflineStorage, discardSyncQueueEntriesFromOtherSessions } from '../utils/offlineStorage'
+import {
+  clearCachedOfflineStores,
+  clearOfflineStorage,
+  discardSyncQueueEntriesFromOtherSessions,
+} from '../utils/offlineStorage'
 import { purgeAppCaches } from '../utils/cachePurge'
+import { currentSessionIdentity, identityOfUser } from '../utils/sessionIdentity'
+import { extractApiErrorMessage } from '../utils/errorFormat'
 
 const AuthContext = createContext(null)
+
+const LAST_SESSION_IDENTITY_KEY = 'last_session_identity'
+const FORMULA_COGS_KEYS = [
+  'goldroad_formula_cogs_v2',
+  'goldroad_formula_cogs_v2_draft',
+  'goldroad_formula_cogs_v2_meta',
+]
+
+const purgeAccountSwitchData = async () => {
+  for (const key of FORMULA_COGS_KEYS) {
+    localStorage.removeItem(key)
+  }
+  localStorage.removeItem('ideasNotesData')
+  localStorage.removeItem('contentCalendarData')
+
+  try {
+    sessionStorage.clear()
+  } catch (e) {
+    console.error('SessionStorage clear error:', e)
+  }
+
+  try {
+    await purgeAppCaches()
+  } catch (e) {
+    console.error('Cache purge error on account switch:', e)
+  }
+
+  try {
+    await clearCachedOfflineStores()
+  } catch (e) {
+    console.error('Offline store purge error on account switch:', e)
+  }
+}
+
+const bestEffortUnsubscribePush = async () => {
+  if (
+    typeof navigator === 'undefined' ||
+    !navigator.serviceWorker ||
+    typeof window === 'undefined' ||
+    !('PushManager' in window)
+  ) {
+    return
+  }
+
+  let timeoutId = null
+  try {
+    const existingReg =
+      typeof navigator.serviceWorker.getRegistration === 'function'
+        ? await navigator.serviceWorker.getRegistration()
+        : null
+    if (!existingReg) {
+      return
+    }
+
+    const registration = await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error('Service worker ready timeout')), 1500)
+      }),
+    ])
+    const subscription = await registration?.pushManager?.getSubscription?.()
+    if (!subscription) {
+      return
+    }
+
+    const payload =
+      typeof subscription.toJSON === 'function' ? subscription.toJSON() : subscription
+    try {
+      await fetch(`${API_BASE_URL}/notifications/unsubscribe`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+    } catch (err) {
+      console.warn('Best-effort backend push unsubscribe failed:', err)
+    }
+
+    await subscription.unsubscribe().catch(() => {})
+  } catch (err) {
+    console.warn('Best-effort push unsubscribe skipped:', err)
+  } finally {
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId)
+    }
+  }
+}
 
 const parseErrorResponse = async (response, fallbackMessage) => {
   const contentType = response.headers.get('content-type') || ''
 
   if (contentType.includes('application/json')) {
-    const payload = await response.json()
-    return payload?.detail || payload?.message || fallbackMessage
+    try {
+      const payload = await response.json()
+      return extractApiErrorMessage(payload, fallbackMessage)
+    } catch {
+      return `${fallbackMessage} (${response.status})`
+    }
   }
 
-  const text = await response.text()
-  if (text.includes('No such app')) {
-    return 'API target is unavailable. Check frontend API proxy/backend URL.'
+  try {
+    const text = await response.text()
+    if (text.includes('No such app')) {
+      return 'API target is unavailable. Check frontend API proxy/backend URL.'
+    }
+  } catch {
+    // Ignore body read failures and return status fallback
   }
 
   return `${fallbackMessage} (${response.status})`
@@ -44,30 +145,72 @@ export function AuthProvider({ children }) {
   // Wait for session validation whenever there is no cached user
   const [user, setUser] = useState(cachedUser)
   const [loading, setLoading] = useState(!cachedUser)
+  const authSeqRef = useRef(0)
 
   // Background validation - never shows loading screen on reload when cachedUser exists
   const validateSession = useCallback(async () => {
+    const seq = ++authSeqRef.current
+
     try {
       const response = await fetch(`${API_BASE_URL}/api/auth/me`, {
         credentials: 'include',
       })
-      
+
+      if (seq !== authSeqRef.current) {
+        return null
+      }
+
       if (response.ok) {
         const data = await response.json()
+        if (seq !== authSeqRef.current) {
+          return null
+        }
+
+        const previousIdentity =
+          currentSessionIdentity() || localStorage.getItem(LAST_SESSION_IDENTITY_KEY)
+        const nextIdentity = identityOfUser(data)
+        if (previousIdentity && nextIdentity && previousIdentity !== nextIdentity) {
+          await purgeAccountSwitchData()
+          if (seq !== authSeqRef.current) {
+            return null
+          }
+        }
+
+        if (nextIdentity) {
+          localStorage.setItem(LAST_SESSION_IDENTITY_KEY, nextIdentity)
+        }
         setUser(data)
         localStorage.setItem('user_data', JSON.stringify(data))
         return data
-      } else {
-        // Session expired or invalid. Removing `user_data` is also what closes the
-        // implicit path into a cross-user replay: the queue stamps each entry with
-        // the session that queued it, so an expired session leaves the device with
-        // no identity to match and a replay refuses those entries instead of
-        // sending them under whoever signs in next (src/utils/sessionIdentity.js).
+      }
+
+      if (response.status === 401 || response.status === 403) {
+        // Session expired or invalid. Preserve last_session_identity so a subsequent
+        // login by a different account still detects the switch, and clear cached
+        // user/notes/drafts. Removing `user_data` also closes the implicit path into
+        // a cross-user replay (src/utils/sessionIdentity.js).
+        const existingIdentity = currentSessionIdentity()
+        if (existingIdentity) {
+          localStorage.setItem(LAST_SESSION_IDENTITY_KEY, existingIdentity)
+        }
         setUser(null)
         localStorage.removeItem('user_data')
+        localStorage.removeItem('ideasNotesData')
+        localStorage.removeItem('goldroad_formula_cogs_v2_draft')
+        return null
+      }
+
+      // Transient 5xx / 429: retain cached user just like network error
+      try {
+        const stored = localStorage.getItem('user_data')
+        return stored ? JSON.parse(stored) : null
+      } catch {
         return null
       }
     } catch (error) {
+      if (seq !== authSeqRef.current) {
+        return null
+      }
       console.error('Auth check failed:', error)
       // On network error, keep cached user (don't kick them out)
       try {
@@ -77,7 +220,9 @@ export function AuthProvider({ children }) {
         return null
       }
     } finally {
-      setLoading(false)
+      if (seq === authSeqRef.current) {
+        setLoading(false)
+      }
     }
   }, [])
 
@@ -87,7 +232,14 @@ export function AuthProvider({ children }) {
     validateSession()
 
     const onUnauthorized = () => {
+      authSeqRef.current += 1
+      const existingIdentity = currentSessionIdentity()
+      if (existingIdentity) {
+        localStorage.setItem(LAST_SESSION_IDENTITY_KEY, existingIdentity)
+      }
       localStorage.removeItem('user_data')
+      localStorage.removeItem('ideasNotesData')
+      localStorage.removeItem('goldroad_formula_cogs_v2_draft')
       setUser(null)
     }
     window.addEventListener('auth-unauthorized', onUnauthorized)
@@ -95,6 +247,10 @@ export function AuthProvider({ children }) {
   }, [validateSession])
 
   const login = async (username, password, rememberMe = false) => {
+    authSeqRef.current += 1
+    const previousIdentity =
+      currentSessionIdentity() || localStorage.getItem(LAST_SESSION_IDENTITY_KEY)
+
     const formData = new FormData()
     formData.append('username', username)
     formData.append('password', password)
@@ -121,6 +277,14 @@ export function AuthProvider({ children }) {
       )
     }
 
+    // Ensure account-switch purge runs even if validateSession did not see previousIdentity
+    const nextIdentity = identityOfUser(validatedUser)
+    if (previousIdentity && nextIdentity && previousIdentity !== nextIdentity) {
+      await purgeAccountSwitchData()
+      localStorage.setItem(LAST_SESSION_IDENTITY_KEY, nextIdentity)
+      localStorage.setItem('user_data', JSON.stringify(validatedUser))
+    }
+
     // The identity on this device just changed, and the offline queue is stamped with
     // the session that queued each entry. An entry stamped with any other identity
     // would replay under the cookie this login just established - user A's queued
@@ -145,7 +309,11 @@ export function AuthProvider({ children }) {
   }
 
   const logout = async () => {
+    authSeqRef.current += 1
     let response
+
+    // Best-effort push unsubscribe while session cookie is still active
+    await bestEffortUnsubscribePush()
 
     try {
       response = await fetch(`${API_BASE_URL}/api/auth/logout`, {
@@ -173,12 +341,17 @@ export function AuthProvider({ children }) {
       )
     }
 
+    authSeqRef.current += 1
     setUser(null)
     // Erase sensitive user and offline data
     localStorage.removeItem('user_data')
     localStorage.removeItem('authToken')
     localStorage.removeItem('contentCalendarData')
     localStorage.removeItem('ideasNotesData')
+    localStorage.removeItem(LAST_SESSION_IDENTITY_KEY)
+    for (const key of FORMULA_COGS_KEYS) {
+      localStorage.removeItem(key)
+    }
     try {
       sessionStorage.clear()
     } catch (e) {

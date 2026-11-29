@@ -1,6 +1,8 @@
 import axios from 'axios';
 import { API_BASE_URL } from './config/apiBaseUrl';
 import { addToSyncQueue } from './utils/offlineStorage';
+import { extractApiErrorMessage } from './utils/errorFormat';
+import { currentSessionIdentity } from './utils/sessionIdentity';
 
 // API Configuration
 // In development, the Vite proxy handles /api routes
@@ -62,11 +64,6 @@ api.interceptors.request.use(
       }
     }
 
-    // Add auth token if available (for future use)
-    const token = localStorage.getItem('authToken');
-    if (token) {
-      config.headers.Authorization = `Bearer ${token}`;
-    }
     return config;
   },
   (error) => {
@@ -102,66 +99,70 @@ api.interceptors.response.use(
     }
     
     const { status, data } = response;
-    
+    const normalizedMessage = extractApiErrorMessage(
+      data ?? error,
+      error.message || `Request failed with status code ${status}`
+    );
+
     // Handle specific HTTP status codes
     switch (status) {
-      case 401:
-        // Unauthorized - clear token and redirect to login (if auth is implemented)
-        // Auth is cookie-based, so this key is one the app never writes; the
-        // session it reports is gone either way. The offline queue is deliberately
-        // left alone here: each entry is stamped with the session that queued it
-        // (src/utils/sessionIdentity.js), so a replay under the next session is
-        // refused by the flush rather than sent.
+      case 401: {
+        // Unauthorized - clear cached user and notify AuthContext.
+        // Preserve last_session_identity before clearing user_data so a subsequent
+        // login by another account still triggers an account-switch purge.
         console.warn('[API] 401 Unauthorized - session expired or invalid');
+        const existingIdentity = currentSessionIdentity();
+        if (existingIdentity) {
+          localStorage.setItem('last_session_identity', existingIdentity);
+        }
         localStorage.removeItem('authToken');
         localStorage.removeItem('user_data');
         if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
           window.dispatchEvent(new Event('auth-unauthorized'));
         }
-        // Could redirect to login: window.location.href = '/login';
         break;
-        
+      }
+
       case 403:
         // Forbidden
         console.warn('[API] 403 Forbidden - access denied');
         break;
-        
+
       case 404:
         // Not found
         console.warn('[API] 404 Not Found:', error.config?.url);
         break;
-        
+
       case 422:
         // Validation error
-        console.warn('[API] 422 Validation Error:', data?.detail || data);
+        console.warn('[API] 422 Validation Error:', normalizedMessage);
         break;
-        
+
       case 500:
         // Server error
-        console.error('[API] 500 Internal Server Error:', data?.detail || 'Unknown server error');
-        // Could show a toast notification here
+        console.error('[API] 500 Internal Server Error:', normalizedMessage);
         break;
-        
+
       case 502:
       case 503:
       case 504:
         // Gateway/Service errors
         console.error(`[API] ${status} Server temporarily unavailable`);
         break;
-        
+
       default:
-        console.error(`[API] Error ${status}:`, data?.detail || error.message);
+        console.error(`[API] Error ${status}:`, normalizedMessage);
     }
-    
-    // Return the error with enhanced message
+
+    // Return the error with normalized string message & detail
     const enhancedError = {
       ...error,
       status,
-      message: data?.detail || data?.message || error.message,
-      detail: data?.detail || error.message,
+      message: normalizedMessage,
+      detail: normalizedMessage,
       isApiError: true,
     };
-    
+
     return Promise.reject(enhancedError);
   }
 );
